@@ -203,7 +203,11 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .layer.tool-text .span { cursor: text; }
 .layer.tool-shape .span, .layer.tool-comment .span { pointer-events: none; }
 .span:hover { box-shadow: 0 0 0 1px var(--accent); background: rgba(26, 111, 224, .05); }
-.span.edited { background: #fff; }
+/* Covers the original glyphs only until the server re-renders the page without them. */
+.span.edited { z-index: 0; }
+.span.masked::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: var(--orig-w); background: #fff; z-index: -1;
+}
 .span[contenteditable="true"] { cursor: text; }
 
 .selected { outline: 1.5px solid var(--accent); outline-offset: 2px; }

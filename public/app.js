@@ -139,6 +139,7 @@ function redo() {
 function markDirty() {
   state.status = "dirty";
   updateStatus();
+  schedulePagePreviews();
 }
 function updateStatus() {
   const el = $("#status-dirty");
@@ -161,6 +162,68 @@ function updateStatus() {
   }
 }
 
+// ---------- page images ----------
+
+// Pages with edited spans are rendered by the server with the original glyphs removed exactly as
+// on export, so the preview needs no white box (which would also hide dotted lines, rules, etc.).
+// Until that image arrives, edited spans mask only their original glyph area (.span.masked).
+const previewCache = new Map(); // "doc|src|scale|edits" -> object URL
+function pageEdits(src) {
+  const ids = [], edits = [];
+  for (const [id, e] of Object.entries(state.edits)) {
+    if (e.page !== src) continue;
+    ids.push(id);
+    edits.push({ bbox: e.bbox, origin: e.origin, size: e.origSize ?? e.size, origSize: e.origSize ?? e.size });
+  }
+  return { ids, edits };
+}
+async function loadPageImage(img) {
+  const src = Number(img.dataset.src);
+  const { ids, edits } = pageEdits(src);
+  const key = JSON.stringify(edits);
+  if (img.dataset.key === key) return syncMasks(img);
+  img.dataset.key = key;
+  const url = `/api/doc/${state.doc.id}/page/${src}?scale=${img.dataset.scale}`;
+  const show = (u) => {
+    img.onload = () => { img._clean = new Set(ids); syncMasks(img); };
+    img.src = u;
+  };
+  if (!edits.length) return show(url);
+  const cacheKey = [state.doc.id, src, img.dataset.scale, key].join("|");
+  if (previewCache.has(cacheKey)) return show(previewCache.get(cacheKey));
+  try {
+    let res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ edits }) });
+    if (res.status === 404) {
+      await reupload();
+      res = await fetch(`/api/doc/${state.doc.id}/page/${src}?scale=${img.dataset.scale}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ edits }) });
+    }
+    if (!res.ok) throw new Error();
+    const objUrl = URL.createObjectURL(await res.blob());
+    previewCache.set(cacheKey, objUrl);
+    if (previewCache.size > 40) {
+      const [oldKey, oldUrl] = previewCache.entries().next().value;
+      previewCache.delete(oldKey);
+      URL.revokeObjectURL(oldUrl);
+    }
+    if (img.dataset.key === key) show(objUrl); // skip if a newer request superseded this one
+  } catch {
+    if (img.dataset.key === key) toast("Không cập nhật được hình xem trước của trang.", true);
+  }
+}
+// Edited spans whose glyphs the current page image still shows get a mask over the original area.
+function syncMasks(img) {
+  const layer = img.parentElement?.querySelector(".layer");
+  if (!layer) return;
+  for (const el of layer.querySelectorAll(".span")) {
+    el.classList.toggle("masked", el.classList.contains("edited") && !img._clean?.has(el.dataset.id));
+  }
+}
+let previewTimer = null;
+function schedulePagePreviews() {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => pagesEl.querySelectorAll(".page-inner > img").forEach((img) => loadPageImage(img)), 250);
+}
+
 // ---------- span edits ----------
 
 function spanView(span) {
@@ -175,7 +238,7 @@ function setEdit(span, patch) {
     next.text === span.text && next.size === span.size && next.family === span.family && next.bold === span.bold &&
     next.italic === span.italic && !next.underline && next.color === rgbToHex(span.color);
   if (unchanged) delete state.edits[span.id];
-  else state.edits[span.id] = { page: spanPage(span.id), bbox: span.bbox, origin: span.origin, ...next };
+  else state.edits[span.id] = { page: spanPage(span.id), bbox: span.bbox, origin: span.origin, origSize: span.size, ...next };
 }
 
 // ---------- upload / documents ----------
@@ -294,12 +357,13 @@ function renderPages() {
       const img = document.createElement("img");
       img.loading = "lazy";
       img.alt = `Trang ${idx + 1}`;
-      const url = () => `/api/doc/${state.doc.id}/page/${src}?scale=${renderScale.toFixed(2)}`;
-      img.src = url();
+      img.dataset.src = src;
+      img.dataset.scale = renderScale.toFixed(2);
       img.onerror = () => {
         if (img.dataset.retried) return toast(`Không tải được hình trang ${idx + 1}.`, true);
         img.dataset.retried = "1";
-        reupload().then(() => (img.src = url())).catch((e) => toast(e.message, true));
+        delete img.dataset.key;
+        reupload().then(() => loadPageImage(img)).catch((e) => toast(e.message, true));
       };
       inner.appendChild(img);
     }
@@ -310,6 +374,8 @@ function renderPages() {
     state.objects.filter((o) => o.page === src).forEach((o) => layer.appendChild(renderObj(o)));
     bindLayer(layer, src);
     inner.appendChild(layer);
+    const img = inner.querySelector("img");
+    if (img) loadPageImage(img);
     wrap.appendChild(inner);
     pagesEl.appendChild(wrap);
   });
@@ -356,6 +422,7 @@ function renderSpan(s) {
     left: s.bbox[0] * z + "px", top: s.bbox[1] * z + "px",
     minWidth: (s.bbox[2] - s.bbox[0]) * z + "px", height: h + "px", lineHeight: h + "px",
   });
+  el.style.setProperty("--orig-w", (s.bbox[2] - s.bbox[0]) * z + "px");
   if (state.edits[s.id]) el.classList.add("edited");
   applyTextStyle(el, v);
   el.textContent = v.text;
@@ -421,6 +488,10 @@ function applyTextStyle(el, v) {
   el.style.textDecoration = v.underline ? "underline" : "none";
   if (v.align) el.style.textAlign = v.align;
   el.style.color = el.classList.contains("edited") || el.classList.contains("obj") ? v.color : "";
+  if (el.classList.contains("span")) {
+    const img = el.closest(".page-inner")?.querySelector("img");
+    el.classList.toggle("masked", el.classList.contains("edited") && !img?._clean?.has(el.dataset.id));
+  }
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";

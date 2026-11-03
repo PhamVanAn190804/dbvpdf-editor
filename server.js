@@ -293,17 +293,27 @@ app.post("/api/upload", uploadRateLimit, (req, res) => {
   });
 });
 
-app.get("/api/doc/:id/page/:n", (req, res) => {
+// GET renders the original page; POST {edits} renders it with the glyphs of edited spans
+// removed exactly as the export does, so the preview needs no white boxes over the page.
+function renderPage(req, res) {
   const d = getDoc(req, res);
   if (!d) return;
   const n = Number(req.params.n);
   const scale = Math.min(Math.max(Number(req.query.scale) || 1.5, 0.25), 4);
+  const edits = Array.isArray(req.body?.edits) ? req.body.edits.slice(0, 5000) : [];
   let doc;
   try {
     doc = mupdf.Document.openDocument(d.bytes, "application/pdf");
     if (!Number.isInteger(n) || n < 0 || n >= doc.countPages())
       return res.status(400).json({ error: "Số trang không hợp lệ." });
     const page = doc.loadPage(n);
+    const cleaned = edits.map((e) => cleanEdit({ ...e, page: n }, doc.countPages())).filter(Boolean);
+    const chars = cleaned.length ? pageChars(page) : null;
+    const bands = cleaned.map((e) => editBand(e, chars));
+    if (bands.length) {
+      for (const r of bands) page.createAnnotation("Redact").setRect(r);
+      page.applyRedactions(false, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE);
+    }
     const pix = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
     const png = pix.asPNG();
     res.set("Content-Type", "image/png").set("Cache-Control", "private, max-age=3600");
@@ -313,7 +323,9 @@ app.get("/api/doc/:id/page/:n", (req, res) => {
   } finally {
     doc?.destroy?.();
   }
-});
+}
+app.get("/api/doc/:id/page/:n", renderPage);
+app.post("/api/doc/:id/page/:n", renderPage);
 
 // Transform a point from MuPDF page space (top-left origin) into PDF user space.
 function makeMapper(mpage, plPage) {
@@ -368,6 +380,54 @@ function frameOffset(rot, dx, dy) {
   return [dx * Math.cos(t) + dy * Math.sin(t), -dx * Math.sin(t) + dy * Math.cos(t)];
 }
 
+// Boxes (ascender to descender) and baselines of every character on a page.
+function pageChars(page) {
+  const chars = [];
+  const stext = page.toStructuredText("preserve-whitespace");
+  stext.walk({
+    onChar(c, origin, font, size, quad) {
+      if (c === " ") return;
+      const xs = [quad[0], quad[2], quad[4], quad[6]];
+      const ys = [quad[1], quad[3], quad[5], quad[7]];
+      chars.push({ box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], base: origin[1] });
+    },
+  });
+  stext.destroy?.();
+  return chars;
+}
+
+// MuPDF removes every glyph whose box touches a redaction rect, and glyph boxes span the full
+// line height, so they overlap neighbouring text: a line above/below with tight leading, or a
+// dotted leader the value was typed onto. Redact only a horizontal band that the edited span's
+// glyphs cross but no other glyph does.
+function editBand(e, chars) {
+  const [x0, y0, x1, y1] = e.bbox;
+  const baseY = e.origin[1];
+  // The band follows the original glyphs, not the (possibly resized) replacement text.
+  const size = e.origSize ?? e.size;
+  const fallback = [x0 + 0.3, baseY - 0.6 * size, x1 - 0.3, baseY - 0.2 * size];
+  if (!chars) return fallback;
+  const own = (c) =>
+    Math.abs(c.base - baseY) < 0.5 && c.box[0] >= x0 - 0.5 && c.box[2] <= x1 + 0.5;
+  // Vertical ranges blocked by other characters overlapping this span horizontally.
+  const blocked = chars
+    .filter((c) => !own(c) && c.box[0] < x1 - 0.3 && c.box[2] > x0 + 0.3 && c.box[1] < y1 && c.box[3] > y0)
+    .map((c) => [c.box[1], c.box[3]])
+    .sort((a, b) => a[0] - b[0]);
+  // A glyph is removed when the rect touches its box, wherever its ink is, so any free
+  // slice of the span's box works.
+  const lo = y0, hi = y1;
+  let best = null, cur = lo;
+  for (const [b0, b1] of [...blocked, [Infinity, Infinity]]) {
+    const end = Math.min(b0, hi);
+    if (end - cur > (best ? best[1] - best[0] : 0)) best = [cur, end];
+    cur = Math.max(cur, b1);
+    if (cur >= hi) break;
+  }
+  if (!best || best[1] - best[0] < 0.4) return fallback;
+  return [x0 + 0.3, best[0] + 0.1, x1 - 0.3, best[1] - 0.1];
+}
+
 function cleanEdit(e, pageCount) {
   if (!e || typeof e !== "object") return null;
   const page = toPage(e.page, pageCount);
@@ -376,7 +436,9 @@ function cleanEdit(e, pageCount) {
   const origin = e.origin.slice(0, 2).map(toNum);
   if (bbox.length < 4 || origin.length < 2 || !finite(...bbox, ...origin)) return null;
   const text = typeof e.text === "string" ? e.text : e.text == null ? "" : String(e.text);
-  return { page, bbox, origin, text, ...textStyle(e) };
+  const style = textStyle(e);
+  const origSize = e.origSize == null ? style.size : clamp(toNum(e.origSize), 1, 500, style.size);
+  return { page, bbox, origin, origSize, text, ...style };
 }
 
 function cleanObject(o, pageCount) {
@@ -468,12 +530,10 @@ app.post("/api/doc/:id/save", async (req, res) => {
       if (!byPage.has(p)) byPage.set(p, { rects: [], whiteouts: [] });
       return byPage.get(p);
     };
+    const charsCache = new Map();
     for (const e of edits) {
-      // Glyph boxes of adjacent lines overlap when leading is tight, and MuPDF removes any
-      // glyph touching the rect, so only redact a thin band just above this line's baseline.
-      const [x0, , x1] = e.bbox;
-      const baseY = e.origin[1];
-      rectsFor(e.page).rects.push([x0 + 0.3, baseY - 0.6 * e.size, x1 - 0.3, baseY - 0.2 * e.size]);
+      if (!charsCache.has(e.page)) charsCache.set(e.page, pageChars(doc.loadPage(e.page)));
+      rectsFor(e.page).rects.push(editBand(e, charsCache.get(e.page)));
     }
     // Whiteout really removes what is under it (text and image pixels), not just covers it.
     for (const o of objects) {

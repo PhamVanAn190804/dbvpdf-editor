@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(dir, "../..");
-const TESTS = ["upload-tests", "edit-tests", "object-tests", "punct-tests", "robust-tests", "whiteout-diff", "pages-tests"];
+const TESTS = ["upload-tests", "edit-tests", "object-tests", "punct-tests", "robust-tests", "whiteout-diff", "pages-tests", "dots-tests"];
 
 function startServer(port, env = {}) {
   const proc = spawn(process.execPath, ["server.js"], { cwd: root, env: { ...process.env, PORT: String(port), ...env } });
