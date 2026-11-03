@@ -1,4 +1,5 @@
 /* Bundled OFL fonts (same files the server embeds into PDFs). */
+@font-face { font-family: "PS Symbols 2"; src: url("/fonts/NotoSansSymbols2-Regular.ttf") format("truetype"); font-display: swap; }
 @font-face { font-family: "PS Inter"; src: url("/fonts/Inter-Regular.ttf") format("truetype"); font-weight: 400; font-style: normal; font-display: swap; }
 @font-face { font-family: "PS Inter"; src: url("/fonts/Inter-Bold.ttf") format("truetype"); font-weight: 700; font-style: normal; font-display: swap; }
 @font-face { font-family: "PS Inter"; src: url("/fonts/Inter-Italic.ttf") format("truetype"); font-weight: 400; font-style: italic; font-display: swap; }

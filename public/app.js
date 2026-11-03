@@ -15,6 +15,12 @@ const FONT_CSS = {
   georgia: "Georgia, serif",
   courier: "'Courier New', Courier, monospace",
 };
+// Mirror the server's glyph fallback chain (Noto Serif/Sans → Inter → Symbols 2) in the preview.
+for (const [id, stack] of Object.entries(FONT_CSS)) {
+  const latin = ["serif", "times", "georgia"].includes(id) ? "'PS Noto Serif'" : "'PS Noto Sans'";
+  const generic = stack.slice(stack.lastIndexOf(",") + 1).trim();
+  FONT_CSS[id] = `${stack.slice(0, stack.lastIndexOf(","))}, ${latin}, 'PS Inter', 'PS Symbols 2', ${generic}`;
+}
 let maxUploadMB = 50;
 const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const OBJ_LABEL = {
