@@ -1,0 +1,8 @@
+node_modules/
+*.log
+.env
+
+# Generated test data and outputs (regenerate with: node test/make-sample.mjs, node test/qa/make-fixtures.mjs)
+test/*.pdf
+test/qa/fixtures/
+test/qa/out/

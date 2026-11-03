@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: dbvpdf-editor
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      # Free instances have 512 MB RAM: keep uploads and the in-memory document store small.
+      - key: MAX_UPLOAD_MB
+        value: "20"
+      - key: MAX_TOTAL_BYTES
+        value: "120000000"
+      - key: UPLOADS_PER_10MIN
+        value: "40"
+      # Shared password for testers; set it in the Render dashboard (leave empty to disable).
+      - key: SITE_PASSWORD
+        sync: false

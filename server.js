@@ -1,0 +1,728 @@
+import express from "express";
+import multer from "multer";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as mupdf from "mupdf";
+import { PDFDocument, rgb, degrees } from "pdf-lib";
+import fontkit from "@pdf-lib/fontkit";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT) || 3000;
+const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB) || 50;
+const MAX_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
+const DOC_TTL_MS = 60 * 60 * 1000;
+// Open-licensed fonts shipped with the app (OFL); system fonts are optional extras.
+const BUNDLED_FONT_DIR = path.join(__dirname, "fonts");
+const SYSTEM_FONT_DIR = process.env.FONT_DIR || (process.platform === "win32" ? "C:\\Windows\\Fonts" : null);
+
+// family -> [regular, bold, italic, bolditalic]
+const FONT_FILES = {
+  inter: ["Inter-Regular.ttf", "Inter-Bold.ttf", "Inter-Italic.ttf", "Inter-BoldItalic.ttf"],
+  sans: ["NotoSans-Regular.ttf", "NotoSans-Bold.ttf", "NotoSans-Italic.ttf", "NotoSans-BoldItalic.ttf"],
+  serif: ["NotoSerif-Regular.ttf", "NotoSerif-Bold.ttf", "NotoSerif-Italic.ttf", "NotoSerif-BoldItalic.ttf"],
+  mono: ["NotoSansMono-Regular.ttf", "NotoSansMono-Bold.ttf", "NotoSansMono-Regular.ttf", "NotoSansMono-Bold.ttf"],
+  // Windows-only extras
+  arial: ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"],
+  segoe: ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"],
+  calibri: ["calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"],
+  tahoma: ["tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"],
+  verdana: ["verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"],
+  times: ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"],
+  georgia: ["georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"],
+  courier: ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"],
+};
+const FONT_LABELS = {
+  inter: "Inter", sans: "Noto Sans", serif: "Noto Serif", mono: "Noto Sans Mono",
+  arial: "Arial", segoe: "Segoe UI", calibri: "Calibri", tahoma: "Tahoma", verdana: "Verdana",
+  times: "Times New Roman", georgia: "Georgia", courier: "Courier New",
+};
+function fontPath(file) {
+  for (const dir of [BUNDLED_FONT_DIR, SYSTEM_FONT_DIR]) {
+    if (dir && fs.existsSync(path.join(dir, file))) return path.join(dir, file);
+  }
+  return null;
+}
+// Families whose regular face is missing on this machine are not offered.
+for (const fam of Object.keys(FONT_FILES)) if (!fontPath(FONT_FILES[fam][0])) delete FONT_FILES[fam];
+if (!FONT_FILES.sans) throw new Error("Bundled fonts missing: expected fonts/NotoSans-*.ttf");
+const SERIF_FAMILIES = new Set(["serif", "times", "georgia"]);
+// Fallbacks for glyphs the chosen font lacks (symbols, CJK, emoji): [regular, bold]
+const FALLBACK_FILES = [
+  ["Inter-Regular.ttf", "Inter-Bold.ttf"], // arrows, math and other punctuation Noto Sans lacks
+  ["NotoSansSymbols2-Regular.ttf", "NotoSansSymbols2-Regular.ttf"],
+  ["malgun.ttf", "malgunbd.ttf"],
+  ["Deng.ttf", "Dengb.ttf"],
+  ["simhei.ttf", "simhei.ttf"],
+  ["seguisym.ttf", "seguisym.ttf"],
+  ["seguiemj.ttf", "seguiemj.ttf"],
+];
+// Zero-width joiners / variation selectors: dropped when no font can draw them.
+const IGNORABLE = /[​-‍⁠︀-️]/;
+const fontCache = new Map(); // file -> { bytes, fk } | null
+function loadFont(file) {
+  if (!fontCache.has(file)) {
+    try {
+      const bytes = fs.readFileSync(fontPath(file));
+      fontCache.set(file, { bytes, fk: fontkit.create(bytes) });
+    } catch {
+      fontCache.set(file, null);
+    }
+  }
+  return fontCache.get(file);
+}
+function fontFile(family, bold, italic) {
+  const files = FONT_FILES[family] || FONT_FILES.sans;
+  return files[(bold ? 1 : 0) + (italic ? 2 : 0)];
+}
+
+// In-memory document store: id -> { bytes, name, lastAccess }
+const docs = new Map();
+const MAX_TOTAL_BYTES = Number(process.env.MAX_TOTAL_BYTES) || 1024 * 1024 * 1024;
+function storeDoc(id, doc) {
+  docs.set(id, doc);
+  let total = 0;
+  for (const d of docs.values()) total += d.bytes.length;
+  // Evict least recently used documents until under the memory cap.
+  const byAge = [...docs.entries()].sort((a, b) => a[1].lastAccess - b[1].lastAccess);
+  for (const [oldId, d] of byAge) {
+    if (total <= MAX_TOTAL_BYTES || oldId === id) break;
+    docs.delete(oldId);
+    total -= d.bytes.length;
+  }
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, d] of docs) if (now - d.lastAccess > DOC_TTL_MS) docs.delete(id);
+}, 5 * 60 * 1000).unref();
+
+function getDoc(req, res) {
+  const d = docs.get(req.params.id);
+  if (!d) res.status(404).json({ error: "Tài liệu không tồn tại hoặc đã hết hạn, hãy tải lên lại.", code: "EXPIRED" });
+  else d.lastAccess = Date.now();
+  return d;
+}
+
+// ---------- text extraction ----------
+
+function classifyFont(font) {
+  const name = font.getName();
+  const lower = name.toLowerCase();
+  // Name hints are more reliable than descriptor flags (often missing or wrong in generated PDFs).
+  let family;
+  const specific = [
+    ["inter", /^inter/], ["arial", /arial|helvetica/], ["times", /times/], ["courier", /courier/],
+    ["segoe", /segoe/], ["calibri", /calibri/], ["tahoma", /tahoma/], ["verdana", /verdana/], ["georgia", /georgia/],
+  ]
+    .find(([fam, re]) => FONT_FILES[fam] && re.test(lower));
+  if (specific) family = specific[0];
+  else if (/courier|mono|consol/.test(lower)) family = "mono";
+  else if (/sans|arial|helvetica|verdana|calibri|segoe|roboto|tahoma|inter|open|gothic|malgun|yahei|hei|dotum|gulim|meiryo|deng/.test(lower)) family = "sans";
+  else if (/times|serif|roman|georgia|garamond|cambria|book|minion|palatino|baskerville|caslon|century|mincho|song|batang|ming|cmr/.test(lower)) family = "serif";
+  else family = font.isMono() ? "mono" : font.isSerif() ? "serif" : "sans";
+  return {
+    name: name.replace(/^[A-Z]{6}\+/, ""),
+    family,
+    bold: font.isBold() || /bold|black|heavy|semibold/.test(lower),
+    italic: font.isItalic() || /italic|oblique/.test(lower),
+  };
+}
+
+function colorToRgb(color) {
+  if (!color || !color.length) return [0, 0, 0];
+  if (color.length === 1) return [color[0], color[0], color[0]];
+  if (color.length === 4) {
+    const [c, m, y, k] = color;
+    return [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)];
+  }
+  return color.slice(0, 3);
+}
+
+function extractSpans(page, pageIndex) {
+  const stext = page.toStructuredText("preserve-whitespace");
+  const spans = [];
+  let cur = null;
+  let lastX1 = null;
+
+  const flush = () => {
+    if (cur && cur.text.trim()) {
+      cur.text = cur.text.replace(/\s+$/, "");
+      cur.bbox = cur.bbox.map((v) => Math.round(v * 100) / 100);
+      cur.id = `p${pageIndex}s${spans.length}`;
+      spans.push(cur);
+    }
+    cur = null;
+  };
+
+  stext.walk({
+    beginLine() {
+      flush();
+      lastX1 = null;
+    },
+    onChar(c, origin, font, size, quad, color) {
+      const xs = [quad[0], quad[2], quad[4], quad[6]];
+      const ys = [quad[1], quad[3], quad[5], quad[7]];
+      const box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+      const info = classifyFont(font);
+      const rgbColor = colorToRgb(color).map((v) => Math.round(v * 1000) / 1000);
+      const sameStyle =
+        cur &&
+        cur.fontName === info.name &&
+        Math.abs(cur.size - size) < 0.1 &&
+        cur.color.every((v, i) => Math.abs(v - rgbColor[i]) < 0.01);
+      const bigGap = lastX1 !== null && box[0] - lastX1 > size * 1.5;
+      if (c === " " && cur && !bigGap) {
+        cur.text += c;
+        lastX1 = box[2];
+        return;
+      }
+      if (!sameStyle || bigGap) {
+        flush();
+        cur = {
+          text: "",
+          bbox: box.slice(),
+          origin: [origin[0], origin[1]],
+          size: Math.round(size * 100) / 100,
+          fontName: info.name,
+          family: info.family,
+          bold: info.bold,
+          italic: info.italic,
+          color: rgbColor,
+        };
+      }
+      cur.text += c;
+      cur.bbox[0] = Math.min(cur.bbox[0], box[0]);
+      cur.bbox[1] = Math.min(cur.bbox[1], box[1]);
+      cur.bbox[2] = Math.max(cur.bbox[2], box[2]);
+      cur.bbox[3] = Math.max(cur.bbox[3], box[3]);
+      lastX1 = box[2];
+    },
+    endLine() {
+      flush();
+    },
+  });
+  flush();
+  stext.destroy?.();
+  return spans;
+}
+
+// ---------- routes ----------
+
+const app = express();
+app.disable("x-powered-by");
+app.set("trust proxy", 1); // behind Render's proxy: req.ip is the real client
+app.get("/healthz", (req, res) => res.send("ok"));
+
+// Optional shared password for test deployments (HTTP Basic auth, any username).
+const SITE_PASSWORD = process.env.SITE_PASSWORD || "";
+if (SITE_PASSWORD) {
+  app.use((req, res, next) => {
+    const [scheme, encoded] = (req.headers.authorization || "").split(" ");
+    const pass = scheme === "Basic" && encoded ? Buffer.from(encoded, "base64").toString().split(":").slice(1).join(":") : "";
+    const ok = pass.length === SITE_PASSWORD.length && crypto.timingSafeEqual(Buffer.from(pass), Buffer.from(SITE_PASSWORD));
+    if (ok) return next();
+    res.set("WWW-Authenticate", 'Basic realm="PDF Studio", charset="UTF-8"').status(401).send("Cần mật khẩu để dùng thử PDF Studio.");
+  });
+}
+
+app.use(express.json({ limit: "60mb" }));
+app.use(express.static(path.join(__dirname, "public")));
+app.use("/fonts", express.static(BUNDLED_FONT_DIR, { maxAge: "30d", immutable: true }));
+
+const fontList = () => Object.keys(FONT_FILES).map((id) => ({ id, label: FONT_LABELS[id] }));
+app.get("/api/fonts", (req, res) => res.json(fontList()));
+app.get("/api/config", (req, res) => res.json({ fonts: fontList(), maxUploadMB: MAX_UPLOAD_MB }));
+
+// Simple per-IP upload limit (fixed window) so one visitor cannot exhaust server memory.
+const UPLOAD_LIMIT = Number(process.env.UPLOADS_PER_10MIN) || (process.env.NODE_ENV === "production" ? 60 : Infinity);
+const uploadHits = new Map(); // ip -> { count, start }
+function uploadRateLimit(req, res, next) {
+  const now = Date.now();
+  const h = uploadHits.get(req.ip);
+  if (!h || now - h.start > 10 * 60 * 1000) uploadHits.set(req.ip, { count: 1, start: now });
+  else if (++h.count > UPLOAD_LIMIT)
+    return res.status(429).json({ error: "Bạn tải lên quá nhiều tệp, vui lòng thử lại sau ít phút." });
+  next();
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, h] of uploadHits) if (now - h.start > 10 * 60 * 1000) uploadHits.delete(ip);
+}, 10 * 60 * 1000).unref();
+
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_BYTES } });
+
+app.post("/api/upload", uploadRateLimit, (req, res) => {
+  upload.single("file")(req, res, (err) => {
+    if (err) {
+      const msg = err.code === "LIMIT_FILE_SIZE" ? `File vượt quá ${MAX_UPLOAD_MB} MB.` : err.message;
+      return res.status(400).json({ error: msg });
+    }
+    if (!req.file) return res.status(400).json({ error: "Chưa chọn file PDF." });
+    const bytes = new Uint8Array(req.file.buffer);
+    if (Buffer.from(bytes.subarray(0, 1024)).indexOf("%PDF") === -1)
+      return res.status(400).json({ error: "File không phải PDF hợp lệ." });
+
+    let doc;
+    try {
+      doc = mupdf.Document.openDocument(bytes, "application/pdf");
+    } catch (e) {
+      return res.status(400).json({ error: "Không đọc được file PDF: " + e.message });
+    }
+    try {
+      if (doc.needsPassword())
+        return res.status(400).json({ error: "PDF đang được bảo vệ bằng mật khẩu, chưa hỗ trợ." });
+      const pages = [];
+      const n = doc.countPages();
+      if (n === 0) return res.status(400).json({ error: "Không đọc được file PDF: file bị hỏng hoặc không có trang nào." });
+      for (let i = 0; i < n; i++) {
+        const page = doc.loadPage(i);
+        const [x0, y0, x1, y1] = page.getBounds();
+        pages.push({ width: x1 - x0, height: y1 - y0, spans: extractSpans(page, i) });
+        page.destroy?.();
+      }
+      const id = crypto.randomUUID();
+      const name = Buffer.from(req.file.originalname, "latin1").toString("utf8");
+      storeDoc(id, { bytes, name, lastAccess: Date.now() });
+      res.json({ id, name, pages });
+    } catch (e) {
+      res.status(500).json({ error: "Lỗi khi phân tích PDF: " + e.message });
+    } finally {
+      doc.destroy?.();
+    }
+  });
+});
+
+app.get("/api/doc/:id/page/:n", (req, res) => {
+  const d = getDoc(req, res);
+  if (!d) return;
+  const n = Number(req.params.n);
+  const scale = Math.min(Math.max(Number(req.query.scale) || 1.5, 0.25), 4);
+  let doc;
+  try {
+    doc = mupdf.Document.openDocument(d.bytes, "application/pdf");
+    if (!Number.isInteger(n) || n < 0 || n >= doc.countPages())
+      return res.status(400).json({ error: "Số trang không hợp lệ." });
+    const page = doc.loadPage(n);
+    const pix = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
+    const png = pix.asPNG();
+    res.set("Content-Type", "image/png").set("Cache-Control", "private, max-age=3600");
+    res.send(Buffer.from(png));
+  } catch (e) {
+    res.status(500).json({ error: "Không render được trang: " + e.message });
+  } finally {
+    doc?.destroy?.();
+  }
+});
+
+// Transform a point from MuPDF page space (top-left origin) into PDF user space.
+function makeMapper(mpage, plPage) {
+  const inv = mupdf.Matrix.invert(mpage.getTransform());
+  const rot = ((plPage.getRotation().angle % 360) + 360) % 360;
+  const pt = (x, y) => [inv[0] * x + inv[2] * y + inv[4], inv[1] * x + inv[3] * y + inv[5]];
+  const rect = ([x0, y0, x1, y1]) => {
+    const a = pt(x0, y0);
+    const b = pt(x1, y1);
+    return { x: Math.min(a[0], b[0]), y: Math.min(a[1], b[1]), width: Math.abs(b[0] - a[0]), height: Math.abs(b[1] - a[1]) };
+  };
+  return { pt, rect, rot };
+}
+
+function hexOrArrayToRgb(c) {
+  if (Array.isArray(c)) return rgb(c[0], c[1], c[2]);
+  const m = /^#?([0-9a-f]{6})$/i.exec(c || "");
+  if (!m) return rgb(0, 0, 0);
+  const v = parseInt(m[1], 16);
+  return rgb(((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255);
+}
+
+// ---------- payload validation: invalid entries are skipped ----------
+
+const toNum = (v) => (typeof v === "number" || (typeof v === "string" && v.trim() !== "") ? Number(v) : NaN);
+const finite = (...vals) => vals.every((v) => Number.isFinite(v));
+const clamp = (v, lo, hi, dflt) => (Number.isFinite(v) ? Math.min(Math.max(v, lo), hi) : dflt);
+const toPage = (v, pageCount) => {
+  const p = toNum(v);
+  return Number.isInteger(p) && p >= 0 && p < pageCount ? p : null;
+};
+const isHex = (c) => typeof c === "string" && /^#?[0-9a-f]{6}$/i.test(c);
+const textStyle = (e) => ({
+  size: clamp(toNum(e.size), 1, 500, 12),
+  family: Object.hasOwn(FONT_FILES, e.family) ? e.family : "sans",
+  bold: !!e.bold,
+  italic: !!e.italic,
+  underline: !!e.underline,
+  align: ["left", "center", "right"].includes(e.align) ? e.align : "left",
+  color: e.color,
+});
+
+// Extra page rotation an object was created under (0/90/180/270), so it stays upright.
+const cleanRot = (v) => {
+  const r = ((Math.round(toNum(v) || 0) % 360) + 360) % 360;
+  return [90, 180, 270].includes(r) ? r : 0;
+};
+
+// Offset (dx, dy) in an object's upright frame -> page space, for a frame turned by -rot degrees.
+function frameOffset(rot, dx, dy) {
+  const t = (rot * Math.PI) / 180;
+  return [dx * Math.cos(t) + dy * Math.sin(t), -dx * Math.sin(t) + dy * Math.cos(t)];
+}
+
+function cleanEdit(e, pageCount) {
+  if (!e || typeof e !== "object") return null;
+  const page = toPage(e.page, pageCount);
+  if (page === null || !Array.isArray(e.bbox) || !Array.isArray(e.origin)) return null;
+  const bbox = e.bbox.slice(0, 4).map(toNum);
+  const origin = e.origin.slice(0, 2).map(toNum);
+  if (bbox.length < 4 || origin.length < 2 || !finite(...bbox, ...origin)) return null;
+  const text = typeof e.text === "string" ? e.text : e.text == null ? "" : String(e.text);
+  return { page, bbox, origin, text, ...textStyle(e) };
+}
+
+function cleanObject(o, pageCount) {
+  if (!o || typeof o !== "object") return null;
+  const page = toPage(o.page, pageCount);
+  if (page === null) return null;
+  const [x, y, w, h] = [o.x, o.y, o.w, o.h].map(toNum);
+  const color = o.color;
+  const strokeWidth = clamp(toNum(o.strokeWidth), 0.1, 50, o.type === "ink" ? 2 : 1.5);
+  const opacity = clamp(toNum(o.opacity), 0.05, 1, o.type === "highlight" ? 0.4 : 1);
+  switch (o.type) {
+    case "text":
+      if (!finite(x, y) || o.text == null) return null;
+      return { type: "text", page, x, y, rot: cleanRot(o.rot), text: String(o.text), ...textStyle(o) };
+    case "whiteout":
+    case "highlight":
+    case "rect":
+    case "ellipse":
+    case "image":
+      if (!finite(x, y, w, h) || w <= 0 || h <= 0) return null;
+      return { type: o.type, page, x, y, w, h, rot: cleanRot(o.rot), color, fill: isHex(o.fill) ? o.fill : null, src: o.src, strokeWidth, opacity };
+    case "line":
+    case "arrow": {
+      const [x1, y1, x2, y2] = [o.x1, o.y1, o.x2, o.y2].map(toNum);
+      if (!finite(x1, y1, x2, y2)) return null;
+      return { type: o.type, page, x1, y1, x2, y2, color, strokeWidth, opacity };
+    }
+    case "ink": {
+      if (!Array.isArray(o.points)) return null;
+      const points = o.points
+        .filter(Array.isArray)
+        .map((s) => s.filter((p) => Array.isArray(p) && finite(toNum(p[0]), toNum(p[1]))).map((p) => [toNum(p[0]), toNum(p[1])]))
+        .filter((s) => s.length >= 2);
+      if (!points.length) return null;
+      return { type: "ink", page, points, color, strokeWidth, opacity };
+    }
+    case "comment":
+      if (!finite(x, y) || typeof o.text !== "string" || !o.text.trim()) return null;
+      return { type: "comment", page, x, y, text: o.text.slice(0, 5000), author: typeof o.author === "string" ? o.author.slice(0, 100) : "" };
+    default:
+      return null;
+  }
+}
+
+// Output page order: [{ src, rotate }]. Defaults to every page, unrotated.
+function cleanOrder(order, pageCount) {
+  if (!Array.isArray(order)) return Array.from({ length: pageCount }, (_, src) => ({ src, rotate: 0 }));
+  const seen = new Set();
+  const out = [];
+  for (const e of order) {
+    const src = toPage(e?.src, pageCount);
+    if (src === null || seen.has(src)) continue;
+    seen.add(src);
+    const r = toNum(e.rotate);
+    out.push({ src, rotate: [90, 180, 270].includes(((r % 360) + 360) % 360) ? ((r % 360) + 360) % 360 : 0 });
+  }
+  return out;
+}
+
+class BadRequest extends Error {}
+
+app.post("/api/doc/:id/save", async (req, res) => {
+  const d = getDoc(req, res);
+  if (!d) return;
+  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  if (!Array.isArray(body.edits ?? []) || !Array.isArray(body.objects ?? []) || !Array.isArray(body.blanks ?? []))
+    return res.status(400).json({ error: "Dữ liệu chỉnh sửa không hợp lệ." });
+  let doc;
+  try {
+    doc = mupdf.Document.openDocument(d.bytes, "application/pdf");
+    const pdfDoc = doc.asPDF();
+
+    // 0) Append blank pages; they get indices after the original pages.
+    const blanks = (body.blanks ?? []).slice(0, 500);
+    for (const b of blanks) {
+      const w = clamp(toNum(b?.w), 10, 5000, 595);
+      const h = clamp(toNum(b?.h), 10, 5000, 842);
+      pdfDoc.insertPage(-1, pdfDoc.addPage([0, 0, w, h], 0, {}, ""));
+    }
+    const pageCount = doc.countPages();
+    const edits = (body.edits ?? []).map((e) => cleanEdit(e, pageCount)).filter(Boolean);
+    const objects = (body.objects ?? []).map((o) => cleanObject(o, pageCount)).filter(Boolean);
+    const order = cleanOrder(body.order, pageCount);
+    if (!order.length) throw new BadRequest("Tài liệu phải còn ít nhất một trang.");
+
+    // 1) Remove the original glyphs of edited spans with MuPDF redactions (text only).
+    const byPage = new Map();
+    const rectsFor = (p) => {
+      if (!byPage.has(p)) byPage.set(p, { rects: [], whiteouts: [] });
+      return byPage.get(p);
+    };
+    for (const e of edits) {
+      // Glyph boxes of adjacent lines overlap when leading is tight, and MuPDF removes any
+      // glyph touching the rect, so only redact a thin band just above this line's baseline.
+      const [x0, , x1] = e.bbox;
+      const baseY = e.origin[1];
+      rectsFor(e.page).rects.push([x0 + 0.3, baseY - 0.6 * e.size, x1 - 0.3, baseY - 0.2 * e.size]);
+    }
+    // Whiteout really removes what is under it (text and image pixels), not just covers it.
+    for (const o of objects) {
+      if (o.type !== "whiteout") continue;
+      rectsFor(o.page).whiteouts.push([o.x, o.y, o.x + o.w, o.y + o.h]);
+    }
+    // Two passes so edit bands never touch image pixels (e.g. text over a photo).
+    const redact = (page, list, imageMethod) => {
+      if (!list.length) return;
+      for (const r of list) page.createAnnotation("Redact").setRect(r);
+      page.applyRedactions(false, imageMethod, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE);
+    };
+    for (const [p, { rects, whiteouts }] of byPage) {
+      const page = doc.loadPage(p);
+      redact(page, rects, mupdf.PDFPage.REDACT_IMAGE_NONE);
+      redact(page, whiteouts, mupdf.PDFPage.REDACT_IMAGE_PIXELS);
+    }
+
+    // Comments become standard PDF sticky notes.
+    for (const o of objects) {
+      if (o.type !== "comment") continue;
+      const annot = doc.loadPage(o.page).createAnnotation("Text");
+      annot.setRect([o.x, o.y, o.x + 20, o.y + 20]);
+      annot.setContents(o.text);
+      if (o.author) annot.setAuthor(o.author);
+      annot.setIcon("Comment");
+      annot.setColor([1, 0.76, 0.03]);
+      annot.update();
+    }
+
+    // decrypt: owner-password-only files would otherwise keep /Encrypt and pdf-lib would
+    // append plaintext objects to an encrypted file.
+    const redacted = doc.saveToBuffer("compress,decrypt").asUint8Array();
+
+    // 2) Draw new content with pdf-lib.
+    const pdf = await PDFDocument.load(redacted, { ignoreEncryption: true });
+    pdf.registerFontkit(fontkit);
+    const embedded = new Map();
+    const embed = async (file) => {
+      // fontkit's subsetter corrupts Noto Sans Symbols 2 outlines, so that font is embedded whole.
+      const subset = !file.startsWith("NotoSansSymbols2");
+      if (!embedded.has(file)) embedded.set(file, await pdf.embedFont(loadFont(file).bytes, { subset }));
+      return embedded.get(file);
+    };
+    // Split a line into runs, each drawn with a font that has its glyphs.
+    const fontRuns = (line, family, bold, italic) => {
+      const primary = fontFile(family, bold, italic);
+      // Some families (e.g. Georgia) lack Vietnamese; borrow from Times/Arial of the same style first.
+      const latin = fontFile(SERIF_FAMILIES.has(family) ? "serif" : "sans", bold, italic);
+      const candidates = [primary, latin, ...FALLBACK_FILES.map((f) => f[bold ? 1 : 0])].filter((f) => loadFont(f));
+      const runs = [];
+      for (const ch of line) {
+        const cp = ch.codePointAt(0);
+        let file = primary;
+        if (!/\s/.test(ch)) {
+          file = candidates.find((f) => loadFont(f).fk.hasGlyphForCodePoint(cp));
+          if (!file && IGNORABLE.test(ch)) continue;
+          file ||= primary;
+        }
+        // keep spaces in the current run
+        if (/\s/.test(ch) && runs.length) file = runs[runs.length - 1].file;
+        if (runs.length && runs[runs.length - 1].file === file) runs[runs.length - 1].text += ch;
+        else runs.push({ file, text: ch });
+      }
+      return runs;
+    };
+    const plPages = pdf.getPages();
+    const mappers = new Map();
+    const mapperFor = (p) => {
+      if (!mappers.has(p)) mappers.set(p, makeMapper(doc.loadPage(p), plPages[p]));
+      return mappers.get(p);
+    };
+    const line = (p, a, b, thickness, color, opacity = 1) => {
+      const m = mapperFor(p);
+      const [ax, ay] = m.pt(a[0], a[1]);
+      const [bx, by] = m.pt(b[0], b[1]);
+      plPages[p].drawLine({ start: { x: ax, y: ay }, end: { x: bx, y: by }, thickness, color, opacity, lineCap: 1 });
+    };
+
+    // x, baselineY: start of the first line in page space. opts.rot turns the text frame so
+    // text added on a page rotated in the editor stays upright after that rotation.
+    const drawTextLines = async (p, text, x, baselineY, opts) => {
+      const rot = opts.rot || 0;
+      const at = (lx, ly) => {
+        const [dx, dy] = frameOffset(rot, lx, ly);
+        return [x + dx, baselineY + dy];
+      };
+      const m = mapperFor(p);
+      const size = Math.max(1, Number(opts.size) || 12);
+      const color = hexOrArrayToRgb(opts.color);
+      const lines = [];
+      for (const raw of String(text).normalize("NFC").split(/\r?\n/)) {
+        const runs = [];
+        let width = 0;
+        for (const run of fontRuns(raw, opts.family, opts.bold, opts.italic)) {
+          const font = await embed(run.file);
+          const w = font.widthOfTextAtSize(run.text, size);
+          runs.push({ ...run, font, w });
+          width += w;
+        }
+        lines.push({ runs, width });
+      }
+      const boxWidth = Math.max(0, ...lines.map((l) => l.width));
+      for (const [i, l] of lines.entries()) {
+        if (!l.runs.length) continue;
+        const shift = opts.align === "center" ? (boxWidth - l.width) / 2 : opts.align === "right" ? boxWidth - l.width : 0;
+        const ly = i * size * 1.2;
+        let lx = shift;
+        for (const run of l.runs) {
+          const [ux, uy] = m.pt(...at(lx, ly));
+          plPages[p].drawText(run.text, { x: ux, y: uy, size, font: run.font, color, rotate: degrees(m.rot + rot) });
+          lx += run.w;
+        }
+        if (opts.underline) {
+          const uly = ly + size * 0.12;
+          line(p, at(shift, uly), at(shift + l.width, uly), Math.max(0.5, size * 0.06), color);
+        }
+      }
+    };
+
+    for (const e of edits) {
+      if (!e.text) continue;
+      await drawTextLines(e.page, e.text, e.origin[0], e.origin[1], e);
+    }
+
+    for (const o of objects) {
+      const m = mapperFor(o.page);
+      const page = plPages[o.page];
+      const stroke = hexOrArrayToRgb(o.color);
+      if (o.type === "text") {
+        // o.x, o.y = top-left of the text box in page space (upright frame turned by o.rot)
+        const [dx, dy] = frameOffset(o.rot, 0, o.size * 0.85);
+        await drawTextLines(o.page, o.text, o.x + dx, o.y + dy, o);
+      } else if (o.type === "whiteout") {
+        page.drawRectangle({ ...m.rect([o.x, o.y, o.x + o.w, o.y + o.h]), color: rgb(1, 1, 1) });
+      } else if (o.type === "highlight") {
+        page.drawRectangle({ ...m.rect([o.x, o.y, o.x + o.w, o.y + o.h]), color: hexOrArrayToRgb(o.color || "#ffeb3b"), opacity: o.opacity });
+      } else if (o.type === "rect") {
+        page.drawRectangle({
+          ...m.rect([o.x, o.y, o.x + o.w, o.y + o.h]),
+          borderColor: stroke, borderWidth: o.strokeWidth, borderOpacity: o.opacity,
+          ...(o.fill ? { color: hexOrArrayToRgb(o.fill), opacity: o.opacity } : {}),
+        });
+      } else if (o.type === "ellipse") {
+        const [cx, cy] = m.pt(o.x + o.w / 2, o.y + o.h / 2);
+        const sideways = m.rot === 90 || m.rot === 270;
+        page.drawEllipse({
+          x: cx, y: cy,
+          xScale: (sideways ? o.h : o.w) / 2, yScale: (sideways ? o.w : o.h) / 2,
+          borderColor: stroke, borderWidth: o.strokeWidth, borderOpacity: o.opacity,
+          ...(o.fill ? { color: hexOrArrayToRgb(o.fill), opacity: o.opacity } : {}),
+        });
+      } else if (o.type === "line" || o.type === "arrow") {
+        line(o.page, [o.x1, o.y1], [o.x2, o.y2], o.strokeWidth, stroke, o.opacity);
+        if (o.type === "arrow") {
+          const ang = Math.atan2(o.y2 - o.y1, o.x2 - o.x1);
+          const len = Math.max(8, o.strokeWidth * 4);
+          for (const da of [Math.PI * 0.85, -Math.PI * 0.85]) {
+            line(o.page, [o.x2, o.y2], [o.x2 + len * Math.cos(ang + da), o.y2 + len * Math.sin(ang + da)], o.strokeWidth, stroke, o.opacity);
+          }
+        }
+      } else if (o.type === "image") {
+        const match = /^data:image\/(png|jpe?g);base64,(.+)$/.exec(o.src || "");
+        if (!match) continue;
+        // Copy into a fresh Uint8Array: small Buffers live at an offset inside Node's shared pool,
+        // and pdf-lib's JPEG embedder ignores byteOffset.
+        const data = new Uint8Array(Buffer.from(match[2], "base64"));
+        let img;
+        try {
+          img = match[1] === "png" ? await pdf.embedPng(data) : await pdf.embedJpg(data);
+        } catch {
+          throw new BadRequest("Ảnh không hợp lệ hoặc bị hỏng.");
+        }
+        // bottom-left corner of the displayed box, mapped to user space
+        const [dx, dy] = frameOffset(o.rot, 0, o.h);
+        const [ux, uy] = m.pt(o.x + dx, o.y + dy);
+        page.drawImage(img, { x: ux, y: uy, width: o.w, height: o.h, rotate: degrees(m.rot + o.rot), opacity: o.opacity });
+      } else if (o.type === "ink") {
+        for (const s of o.points) {
+          for (let i = 1; i < s.length; i++) line(o.page, s[i - 1], s[i], o.strokeWidth, stroke, o.opacity);
+        }
+      }
+    }
+
+    // 3) Extra rotation, then page order/deletion.
+    for (const { src, rotate } of order) {
+      if (rotate) plPages[src].setRotation(degrees((plPages[src].getRotation().angle + rotate) % 360));
+    }
+    let out = await pdf.save();
+    const sameOrder = order.length === plPages.length && order.every((e, i) => e.src === i);
+    if (!sameOrder) {
+      // MuPDF drops links/outlines into removed pages; garbage=compact then deletes every
+      // object no longer referenced, so deleted pages' content is really gone from the file.
+      const final = mupdf.Document.openDocument(out, "application/pdf").asPDF();
+      try {
+        const root = final.getTrailer().get("Root");
+        const acroForm = root.get("AcroForm");
+        final.rearrangePages(order.map((e) => e.src));
+        // rearrangePages drops /AcroForm; restore it, keeping only fields whose widgets
+        // sit on pages that survived (so deleted pages are not kept alive through /P).
+        if (!acroForm.isNull()) {
+          const kept = new Set();
+          for (let i = 0; i < final.countPages(); i++) kept.add(final.findPage(i).asIndirect());
+          const keepField = (f) => {
+            const kids = f.get("Kids");
+            if (kids.isArray()) {
+              const live = final.newArray();
+              for (let i = 0; i < kids.length; i++) if (keepField(kids.get(i))) live.push(kids.get(i));
+              if (!live.length) return false;
+              f.put("Kids", live);
+              return true;
+            }
+            const p = f.get("P");
+            return p.isNull() || kept.has(p.asIndirect());
+          };
+          const fields = acroForm.get("Fields");
+          const live = final.newArray();
+          if (fields.isArray()) for (let i = 0; i < fields.length; i++) if (keepField(fields.get(i))) live.push(fields.get(i));
+          acroForm.put("Fields", live);
+          root.put("AcroForm", acroForm);
+        }
+        out = final.saveToBuffer("garbage=compact,compress").asUint8Array();
+      } finally {
+        final.destroy?.();
+      }
+    }
+
+    const base = d.name.replace(/\.pdf$/i, "");
+    res.set("Content-Type", "application/pdf");
+    res.set("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(base + "-edited.pdf")}`);
+    res.send(Buffer.from(out));
+  } catch (e) {
+    if (e instanceof BadRequest) return res.status(400).json({ error: e.message });
+    console.error(e);
+    res.status(500).json({ error: "Lỗi khi lưu PDF: " + e.message });
+  } finally {
+    doc?.destroy?.();
+  }
+});
+
+// JSON errors (e.g. malformed request bodies) instead of Express's HTML page with stack traces.
+app.use((err, req, res, next) => {
+  const status = err.status || err.statusCode || 500;
+  if (status >= 500) console.error(err);
+  res.status(status).json({
+    error: err.type === "entity.parse.failed" ? "Dữ liệu JSON không hợp lệ."
+      : err.type === "entity.too.large" ? "Dữ liệu gửi lên quá lớn."
+      : status >= 500 ? "Lỗi máy chủ." : "Yêu cầu không hợp lệ.",
+  });
+});
+
+app.listen(PORT, () => console.log(`PDF editor running at http://localhost:${PORT}`));

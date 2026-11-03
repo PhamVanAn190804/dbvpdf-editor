@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PDF Studio</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Icon sprite (Lucide-style strokes) -->
+  <svg width="0" height="0" style="position:absolute">
+    <defs>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></symbol>
+      <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
+      <symbol id="i-pointer" viewBox="0 0 24 24"><path d="m4 4 7.07 17 2.51-7.39L21 11.07z"/></symbol>
+      <symbol id="i-type" viewBox="0 0 24 24"><path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/></symbol>
+      <symbol id="i-shapes" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1"/><circle cx="17" cy="17" r="4"/><path d="M17 3l4 7h-8z"/></symbol>
+      <symbol id="i-pen" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+      <symbol id="i-comment" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol>
+      <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+      <symbol id="i-zoom-out" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3M8 11h6"/></symbol>
+      <symbol id="i-zoom-in" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3M11 8v6M8 11h6"/></symbol>
+      <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></symbol>
+      <symbol id="i-expand" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
+      <symbol id="i-align-left" viewBox="0 0 24 24"><path d="M3 6h18M3 12h12M3 18h16"/></symbol>
+      <symbol id="i-align-center" viewBox="0 0 24 24"><path d="M3 6h18M6 12h12M4 18h16"/></symbol>
+      <symbol id="i-align-right" viewBox="0 0 24 24"><path d="M3 6h18M9 12h12M5 18h16"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="app" id="app">
+    <header class="appbar">
+      <div class="logo">
+        <span class="logo-mark"><svg><use href="#i-file"/></svg></span>
+        <span class="logo-text">PDF Studio</span>
+      </div>
+      <div class="filename" id="filename" hidden>
+        <svg class="ic"><use href="#i-file"/></svg><span id="filename-text"></span>
+      </div>
+      <div class="grow"></div>
+      <button class="btn ghost" id="btn-open" title="Mở tệp" aria-label="Mở tệp"><svg class="ic"><use href="#i-upload"/></svg><span>Mở tệp</span></button>
+      <button class="btn outline" id="btn-draft" title="Lưu bản nháp trên trình duyệt" aria-label="Lưu bản nháp" disabled><svg class="ic"><use href="#i-cloud"/></svg><span>Lưu bản nháp</span></button>
+      <button class="btn primary" id="btn-export" title="Xuất PDF" aria-label="Xuất PDF" disabled><svg class="ic"><use href="#i-download"/></svg><span>Xuất PDF</span></button>
+      <div class="avatar" title="Tài khoản">AN</div>
+    </header>
+
+    <nav class="toolbar" id="toolbar">
+      <div class="tools">
+        <button class="tool active" data-tool="select" title="Chọn và chỉnh sửa (V)"><svg class="ic"><use href="#i-pointer"/></svg><span>Chọn</span></button>
+        <button class="tool" data-tool="text" title="Thêm/sửa văn bản (T)"><svg class="ic"><use href="#i-type"/></svg><span>Văn bản</span></button>
+        <button class="tool" data-tool="image" title="Chèn hình ảnh"><svg class="ic"><use href="#i-image"/></svg><span>Hình ảnh</span></button>
+        <div class="dropdown" id="shape-dd">
+          <button class="tool" data-tool="shape" title="Hình dạng"><svg class="ic"><use href="#i-shapes"/></svg><span id="shape-label">Hình dạng</span><svg class="ic sm"><use href="#i-chevron"/></svg></button>
+          <div class="menu" id="shape-menu" hidden>
+            <button data-shape="rect">▭ Hình chữ nhật</button>
+            <button data-shape="ellipse">◯ Hình elip</button>
+            <button data-shape="line">╱ Đường thẳng</button>
+            <button data-shape="arrow">➝ Mũi tên</button>
+            <button data-shape="ink">✎ Vẽ tự do</button>
+            <hr>
+            <button data-shape="highlight">▤ Tô sáng</button>
+            <button data-shape="whiteout">▢ Phủ trắng <small>(xoá hẳn nội dung bên dưới)</small></button>
+          </div>
+        </div>
+        <button class="tool" data-tool="sign" title="Ký tên"><svg class="ic"><use href="#i-pen"/></svg><span>Ký tên</span></button>
+        <button class="tool" data-tool="comment" title="Chú thích / bình luận"><svg class="ic"><use href="#i-comment"/></svg><span>Chú thích</span></button>
+      </div>
+      <div class="grow"></div>
+      <button class="tool" id="btn-find" title="Tìm và thay thế (Ctrl+F)"><svg class="ic"><use href="#i-search"/></svg><span>Tìm &amp; thay thế</span></button>
+      <span class="vsep"></span>
+      <button class="icon-btn" id="btn-undo" title="Hoàn tác (Ctrl+Z)" disabled><svg class="ic"><use href="#i-undo"/></svg></button>
+      <button class="icon-btn" id="btn-redo" title="Làm lại (Ctrl+Y)" disabled><svg class="ic"><use href="#i-redo"/></svg></button>
+    </nav>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="side-head">
+          <span><svg class="ic sm"><use href="#i-layers"/></svg> TRANG</span>
+          <button class="icon-btn sm" id="btn-add-page" title="Thêm trang trắng" disabled><svg class="ic"><use href="#i-plus"/></svg></button>
+        </div>
+        <div class="thumbs" id="thumbs"></div>
+        <div class="secure-note">
+          <svg class="ic"><use href="#i-shield"/></svg>
+          <div><b>Tệp của bạn được bảo mật</b><span>Tự động xoá khỏi máy chủ sau 1 giờ không dùng. Không chia sẻ với bên thứ ba.</span></div>
+        </div>
+      </aside>
+
+      <div class="scrim" id="scrim"></div>
+      <section class="center">
+        <div class="subbar" id="subbar">
+          <button class="icon-btn mobile-only" id="toggle-left" title="Danh sách trang" aria-label="Danh sách trang"><svg class="ic"><use href="#i-layers"/></svg></button>
+          <div class="pager">
+            Trang <input id="page-input" type="number" min="1" value="1" disabled> / <span id="page-total">0</span>
+          </div>
+          <div class="grow"></div>
+          <button class="icon-btn" id="zoom-out" title="Thu nhỏ"><svg class="ic"><use href="#i-zoom-out"/></svg></button>
+          <select id="zoom-select" title="Mức phóng">
+            <option value="0.5">50%</option><option value="0.75">75%</option><option value="1" selected>100%</option>
+            <option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option>
+            <option value="3">300%</option><option value="fit">Vừa chiều rộng</option>
+          </select>
+          <button class="icon-btn" id="zoom-in" title="Phóng to"><svg class="ic"><use href="#i-zoom-in"/></svg></button>
+          <span class="vsep"></span>
+          <button class="icon-btn" id="btn-rotate" title="Xoay trang hiện tại"><svg class="ic"><use href="#i-rotate"/></svg></button>
+          <button class="icon-btn" id="btn-fullscreen" title="Toàn màn hình"><svg class="ic"><use href="#i-expand"/></svg></button>
+          <button class="icon-btn mobile-only" id="toggle-right" title="Thuộc tính &amp; bình luận" aria-label="Thuộc tính và bình luận"><svg class="ic"><use href="#i-info"/></svg></button>
+        </div>
+
+        <div class="scroller" id="scroller">
+          <section class="dropzone" id="dropzone">
+            <div class="dz-card">
+              <div class="dz-icon"><svg><use href="#i-file"/></svg></div>
+              <h1>Chỉnh sửa PDF ngay trên trình duyệt</h1>
+              <p>Sửa trực tiếp chữ có sẵn, thêm văn bản, hình ảnh, chữ ký, hình vẽ và bình luận — rồi xuất ra PDF.</p>
+              <label class="btn primary lg">
+                <svg class="ic"><use href="#i-upload"/></svg> Chọn tệp PDF
+                <input type="file" id="file-input" accept="application/pdf,.pdf" hidden>
+              </label>
+              <p class="muted">hoặc kéo thả tệp vào đây · tối đa <span id="max-size">50</span> MB</p>
+              <p class="error" id="upload-error" hidden></p>
+              <div class="draft-card" id="draft-card" hidden>
+                <div><b>Bản nháp đã lưu</b><span id="draft-info"></span></div>
+                <button class="btn primary" id="draft-resume">Tiếp tục</button>
+                <button class="btn ghost" id="draft-discard">Xoá</button>
+              </div>
+            </div>
+          </section>
+          <div class="pages" id="pages" hidden></div>
+        </div>
+
+        <footer class="statusbar">
+          <span class="dirty" id="status-dirty"><i></i><span>Chưa mở tệp</span></span>
+          <div class="grow"></div>
+          <span id="status-pages"></span>
+          <span id="status-size"></span>
+        </footer>
+      </section>
+
+      <aside class="panel">
+        <div class="tabs">
+          <button class="tab active" data-tab="props">Thuộc tính</button>
+          <button class="tab" data-tab="comments">Bình luận <span class="count" id="comment-count" hidden></span></button>
+        </div>
+        <div class="tab-body" id="tab-props"></div>
+        <div class="tab-body" id="tab-comments" hidden></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Find & replace -->
+  <div class="modal" id="find-dialog" hidden>
+    <div class="modal-box">
+      <div class="modal-head"><h3>Tìm &amp; thay thế</h3><button class="icon-btn" data-close title="Đóng" aria-label="Đóng"><svg class="ic"><use href="#i-x"/></svg></button></div>
+      <label class="field">Tìm<input id="find-text" type="text" autocomplete="off"></label>
+      <label class="field">Thay bằng<input id="replace-text" type="text" autocomplete="off"></label>
+      <label class="check"><input id="find-case" type="checkbox"> Phân biệt hoa/thường</label>
+      <p class="muted sm">Chỉ tìm trong từng đoạn chữ cùng định dạng; cụm từ nằm ở hai kiểu chữ khác nhau (vd. một nửa in đậm) sẽ không khớp.</p>
+      <p id="find-result" class="find-result"></p>
+      <div class="modal-actions">
+        <button class="btn outline" id="find-count">Đếm kết quả</button>
+        <button class="btn primary" id="find-apply">Thay tất cả</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Signature -->
+  <div class="modal" id="sign-dialog" hidden>
+    <div class="modal-box wide">
+      <div class="modal-head"><h3>Tạo chữ ký</h3><button class="icon-btn" data-close title="Đóng" aria-label="Đóng"><svg class="ic"><use href="#i-x"/></svg></button></div>
+      <div class="seg" id="sign-tabs">
+        <button class="active" data-sign="draw">Vẽ</button>
+        <button data-sign="type">Gõ chữ</button>
+        <button data-sign="upload">Tải ảnh</button>
+      </div>
+      <div class="sign-pane" data-pane="draw">
+        <canvas id="sign-canvas" width="900" height="300"></canvas>
+        <div class="sign-row">
+          <span class="muted sm">Màu mực</span>
+          <button class="swatch on" data-ink="#111827" style="--c:#111827"></button>
+          <button class="swatch" data-ink="#1d4ed8" style="--c:#1d4ed8"></button>
+          <button class="swatch" data-ink="#b91c1c" style="--c:#b91c1c"></button>
+          <div class="grow"></div>
+          <button class="btn ghost" id="sign-clear">Xoá nét</button>
+        </div>
+      </div>
+      <div class="sign-pane" data-pane="type" hidden>
+        <input id="sign-name" class="sign-name" type="text" placeholder="Nhập họ tên" autocomplete="off">
+        <div class="sign-fonts" id="sign-fonts"></div>
+      </div>
+      <div class="sign-pane" data-pane="upload" hidden>
+        <label class="upload-box">
+          <svg class="ic"><use href="#i-upload"/></svg> Chọn ảnh chữ ký (PNG/JPG, nền trắng sẽ được làm trong suốt)
+          <input type="file" id="sign-file" accept="image/png,image/jpeg" hidden>
+        </label>
+        <img id="sign-upload-preview" alt="" hidden>
+      </div>
+      <div class="saved-sigs" id="saved-sigs"></div>
+      <div class="modal-actions">
+        <label class="check"><input type="checkbox" id="sign-remember" checked> Lưu chữ ký để dùng lại</label>
+        <div class="grow"></div>
+        <button class="btn outline" data-close>Huỷ</button>
+        <button class="btn primary" id="sign-use">Chèn chữ ký</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="popover" id="page-menu" hidden>
+    <button data-act="rotate-cw">Xoay phải 90°</button>
+    <button data-act="rotate-ccw">Xoay trái 90°</button>
+    <button data-act="up">Di chuyển lên</button>
+    <button data-act="down">Di chuyển xuống</button>
+    <button data-act="blank-after">Chèn trang trắng phía sau</button>
+    <hr>
+    <button data-act="delete" class="danger">Xoá trang</button>
+  </div>
+
+  <input type="file" id="image-input" accept="image/png,image/jpeg" hidden>
+  <div class="busy" id="busy" hidden><div class="spinner"></div><span id="busy-text">Đang xử lý…</span></div>
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

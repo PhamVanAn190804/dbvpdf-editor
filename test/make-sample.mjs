@@ -1,0 +1,23 @@
+// Generates test/sample.pdf: Helvetica + Arial(Vietnamese) text, colors, two pages (2nd rotated 90).
+import fs from "node:fs";
+import { PDFDocument, StandardFonts, rgb, degrees } from "pdf-lib";
+import fontkit from "@pdf-lib/fontkit";
+const pdf = await PDFDocument.create();
+pdf.registerFontkit(fontkit);
+const helv = await pdf.embedFont(StandardFonts.Helvetica);
+const timesB = await pdf.embedFont(StandardFonts.TimesRomanBold);
+const arial = await pdf.embedFont(fs.readFileSync("C:/Windows/Fonts/arial.ttf"), { subset: true });
+const p1 = pdf.addPage([595, 842]);
+p1.drawRectangle({ x: 40, y: 700, width: 515, height: 60, color: rgb(0.9, 0.95, 1) });
+p1.drawText("INVOICE No. 12345", { x: 50, y: 770, size: 24, font: timesB, color: rgb(0.1, 0.2, 0.6) });
+p1.drawText("Customer: John Smith", { x: 50, y: 730, size: 14, font: helv });
+p1.drawText("Total amount: 1,000 USD", { x: 50, y: 710, size: 14, font: helv, color: rgb(0.8, 0, 0) });
+p1.drawText("Khách hàng: Nguyễn Văn An", { x: 50, y: 650, size: 16, font: arial });
+p1.drawText("Địa chỉ: 123 Lê Lợi, Quận 1, TP. Hồ Chí Minh", { x: 50, y: 625, size: 12, font: arial });
+p1.drawText("Left column", { x: 50, y: 580, size: 12, font: helv });
+p1.drawText("Right column", { x: 350, y: 580, size: 12, font: helv });
+const p2 = pdf.addPage([595, 842]);
+p2.setRotation(degrees(90));
+p2.drawText("Rotated page text", { x: 50, y: 50, size: 18, font: helv, rotate: degrees(90) });
+fs.writeFileSync(new URL("./sample.pdf", import.meta.url), await pdf.save());
+console.log("ok");
