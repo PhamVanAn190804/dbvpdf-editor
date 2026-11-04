@@ -3,8 +3,12 @@
 Web app for editing PDFs in the browser: edit existing text, add text, images, signatures, shapes and
 comments, manage pages, and export the edited PDF.
 
-- `server.js` – Express server. MuPDF (WASM) extracts text, renders pages and removes original glyphs;
-  pdf-lib + fontkit draws the new content.
+- `server.js` – Express server. MuPDF (WASM) extracts text and renders pages; pdf-lib + fontkit draws
+  new content.
+- `text-edit.js` – in-place text editing: removes exactly the edited glyphs from the content stream
+  (forms included), so dotted leaders and overlapping text stay, and redraws the replacement with the
+  span's own embedded font, size, colour and matrix. Characters that font lacks use the closest bundled
+  font. The page preview is rendered by the same code, so it matches the export.
 - `public/` – UI (vanilla HTML/CSS/JS).
 - `fonts/` – bundled fonts (Inter, Noto Sans/Serif/Mono, Noto Sans Symbols 2), SIL Open Font License
   (`fonts/OFL-*.txt`). On Windows, system fonts (Arial, Times New Roman…) are offered as extras.

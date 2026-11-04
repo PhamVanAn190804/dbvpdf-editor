@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import * as mupdf from "mupdf";
 import { PDFDocument, rgb, degrees } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
+import { applyTextEdits, updateToUnicode } from "./text-edit.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -112,14 +113,15 @@ function classifyFont(font) {
   // Name hints are more reliable than descriptor flags (often missing or wrong in generated PDFs).
   let family;
   const specific = [
-    ["inter", /^inter/], ["arial", /arial|helvetica/], ["times", /times/], ["courier", /courier/],
+    ["inter", /^inter/], ["arial", /arial|helvetica|heros|liberationsans|arimo/], ["times", /times|termes|liberationserif|tinos/],
+    ["courier", /courier|cursor|liberationmono|cousine/],
     ["segoe", /segoe/], ["calibri", /calibri/], ["tahoma", /tahoma/], ["verdana", /verdana/], ["georgia", /georgia/],
   ]
     .find(([fam, re]) => FONT_FILES[fam] && re.test(lower));
   if (specific) family = specific[0];
   else if (/courier|mono|consol/.test(lower)) family = "mono";
-  else if (/sans|arial|helvetica|verdana|calibri|segoe|roboto|tahoma|inter|open|gothic|malgun|yahei|hei|dotum|gulim|meiryo|deng/.test(lower)) family = "sans";
-  else if (/times|serif|roman|georgia|garamond|cambria|book|minion|palatino|baskerville|caslon|century|mincho|song|batang|ming|cmr/.test(lower)) family = "serif";
+  else if (/sans|arial|helvetica|verdana|calibri|segoe|roboto|tahoma|inter|open|gothic|heros|avo|malgun|yahei|hei|dotum|gulim|meiryo|deng/.test(lower)) family = "sans";
+  else if (/times|serif|roman|georgia|garamond|cambria|book|minion|palatino|baskerville|caslon|century|mincho|song|batang|ming|cmr|termes|pagella|bonum|schola/.test(lower)) family = "serif";
   else family = font.isMono() ? "mono" : font.isSerif() ? "serif" : "sans";
   return {
     name: name.replace(/^[A-Z]{6}\+/, ""),
@@ -306,13 +308,11 @@ function renderPage(req, res) {
     doc = mupdf.Document.openDocument(d.bytes, "application/pdf");
     if (!Number.isInteger(n) || n < 0 || n >= doc.countPages())
       return res.status(400).json({ error: "Số trang không hợp lệ." });
-    const page = doc.loadPage(n);
     const cleaned = edits.map((e) => cleanEdit({ ...e, page: n }, doc.countPages())).filter(Boolean);
-    const chars = cleaned.length ? pageChars(page) : null;
-    const bands = cleaned.map((e) => editBand(e, chars));
-    if (bands.length) {
-      for (const r of bands) page.createAnnotation("Redact").setRect(r);
-      page.applyRedactions(false, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE);
+    let page = doc.loadPage(n);
+    if (cleaned.length) {
+      drawItemsMupdf(doc, n, applySpanEdits(doc, cleaned).get(n) || []);
+      page = doc.loadPage(n);
     }
     const pix = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
     const png = pix.asPNG();
@@ -340,13 +340,14 @@ function makeMapper(mpage, plPage) {
   return { pt, rect, rot };
 }
 
-function hexOrArrayToRgb(c) {
-  if (Array.isArray(c)) return rgb(c[0], c[1], c[2]);
+function hexOrArrayToRgbArray(c) {
+  if (Array.isArray(c)) return [0, 1, 2].map((i) => clamp(toNum(c[i]), 0, 1, 0));
   const m = /^#?([0-9a-f]{6})$/i.exec(c || "");
-  if (!m) return rgb(0, 0, 0);
+  if (!m) return [0, 0, 0];
   const v = parseInt(m[1], 16);
-  return rgb(((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255);
+  return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
 }
+const hexOrArrayToRgb = (c) => rgb(...hexOrArrayToRgbArray(c));
 
 // ---------- payload validation: invalid entries are skipped ----------
 
@@ -438,7 +439,101 @@ function cleanEdit(e, pageCount) {
   const text = typeof e.text === "string" ? e.text : e.text == null ? "" : String(e.text);
   const style = textStyle(e);
   const origSize = e.origSize == null ? style.size : clamp(toNum(e.origSize), 1, 500, style.size);
-  return { page, bbox, origin, origSize, text, ...style };
+  // keepFont: the span's own font is unchanged, so the replacement is drawn with the embedded font.
+  const fontName = typeof e.fontName === "string" ? e.fontName.slice(0, 200) : null;
+  return { page, bbox, origin, origSize, text, keepFont: e.keepFont !== false, fontName, ...style };
+}
+
+// ---------- span edits: shared by the page preview and the export ----------
+
+// Runs of substitute fonts for text the original font cannot show; width is at size 1.
+const layoutWidth = (file, text) => {
+  const { fk } = loadFont(file);
+  return fk.layout(text).glyphs.reduce((w, g) => w + g.advanceWidth, 0) / fk.unitsPerEm;
+};
+function fallbackRuns(text, e) {
+  return fontRuns(text, e.family, e.bold, e.italic).map((r) => ({ ...r, width: layoutWidth(r.file, r.text) }));
+}
+
+// Split a line into runs, each drawn with a font that has its glyphs.
+function fontRuns(line, family, bold, italic) {
+  const primary = fontFile(family, bold, italic);
+  // Some families (e.g. Georgia) lack Vietnamese; borrow from Noto of the same style first.
+  const latin = fontFile(SERIF_FAMILIES.has(family) ? "serif" : "sans", bold, italic);
+  const candidates = [primary, latin, ...FALLBACK_FILES.map((f) => f[bold ? 1 : 0])].filter((f) => loadFont(f));
+  const runs = [];
+  for (const ch of line) {
+    const cp = ch.codePointAt(0);
+    let file = primary;
+    if (!/\s/.test(ch)) {
+      file = candidates.find((f) => loadFont(f).fk.hasGlyphForCodePoint(cp));
+      if (!file && IGNORABLE.test(ch)) continue;
+      file ||= primary;
+    }
+    // keep spaces in the current run
+    if (/\s/.test(ch) && runs.length) file = runs[runs.length - 1].file;
+    if (runs.length && runs[runs.length - 1].file === file) runs[runs.length - 1].text += ch;
+    else runs.push({ file, text: ch });
+  }
+  return runs;
+}
+
+// Applies the span edits of every page in place (MuPDF document); returns the draw items per page.
+function applySpanEdits(doc, edits) {
+  const byPage = new Map();
+  for (const e of edits) {
+    if (!byPage.has(e.page)) byPage.set(e.page, []);
+    byPage.get(e.page).push({ ...e, color: hexOrArrayToRgbArray(e.color) });
+  }
+  const fontCache = new Map();
+  const itemsByPage = new Map();
+  for (const [p, list] of byPage) {
+    let chars = null;
+    const band = (e) => editBand(e, (chars ??= pageChars(doc.loadPage(p))));
+    const { items } = applyTextEdits(doc, p, list, { fallback: fallbackRuns, band, fontCache });
+    itemsByPage.set(p, items);
+  }
+  updateToUnicode(doc, fontCache);
+  return itemsByPage;
+}
+
+const num5 = (v) => String(Math.round(v * 1e5) / 1e5);
+// Content for one substitute-font run: hex is the encoded glyph string, font the resource name.
+function runOps({ x, y, size, angle, color }, font, hex) {
+  const t = (angle * Math.PI) / 180;
+  const m = [Math.cos(t), Math.sin(t), -Math.sin(t), Math.cos(t), x, y];
+  return `BT /${font} ${num5(size)} Tf 0 Tc 0 Tw 100 Tz 0 Ts 0 Tr ${color.map(num5).join(" ")} rg ${m.map(num5).join(" ")} Tm ${hex} Tj ET`;
+}
+
+// Preview only: draws the items with MuPDF (substitute fonts embedded whole; the export subsets them via pdf-lib).
+function drawItemsMupdf(doc, pageIndex, items) {
+  if (!items.length) return;
+  const pdf = doc.asPDF();
+  const pageObj = pdf.findPage(pageIndex);
+  let res = pageObj.getInheritable("Resources");
+  if (res.isNull()) { res = pdf.newDictionary(); pageObj.put("Resources", res); }
+  let fonts = res.get("Font");
+  if (fonts.isNull()) { fonts = pdf.newDictionary(); res.put("Font", fonts); }
+  const names = new Map();
+  let ops = "";
+  for (const it of items) {
+    if (it.raw) { ops += it.raw + "\n"; continue; }
+    const { run } = it;
+    if (!names.has(run.file)) {
+      const nm = `PSP${names.size}`;
+      fonts.put(nm, pdf.addFont(new mupdf.Font(run.file, loadFont(run.file).bytes)));
+      names.set(run.file, nm);
+    }
+    const gids = loadFont(run.file).fk.layout(run.text).glyphs.map((g) => g.id.toString(16).padStart(4, "0")).join("");
+    ops += runOps(it, names.get(run.file), `<${gids}>`) + "\n";
+  }
+  const cur = pageObj.get("Contents");
+  const arr = pdf.newArray();
+  arr.push(pdf.addStream(Buffer.from("q\n"), {}));
+  if (cur.isArray()) for (let i = 0; i < cur.length; i++) arr.push(cur.get(i));
+  else if (!cur.isNull()) arr.push(cur);
+  arr.push(pdf.addStream(Buffer.from("\nQ\n" + ops), {}));
+  pageObj.put("Contents", arr);
 }
 
 function cleanObject(o, pageCount) {
@@ -524,32 +619,24 @@ app.post("/api/doc/:id/save", async (req, res) => {
     const order = cleanOrder(body.order, pageCount);
     if (!order.length) throw new BadRequest("Tài liệu phải còn ít nhất một trang.");
 
-    // 1) Remove the original glyphs of edited spans with MuPDF redactions (text only).
+    // 1) Edited spans and whiteouts (MuPDF).
     const byPage = new Map();
     const rectsFor = (p) => {
-      if (!byPage.has(p)) byPage.set(p, { rects: [], whiteouts: [] });
+      if (!byPage.has(p)) byPage.set(p, { whiteouts: [] });
       return byPage.get(p);
     };
-    const charsCache = new Map();
-    for (const e of edits) {
-      if (!charsCache.has(e.page)) charsCache.set(e.page, pageChars(doc.loadPage(e.page)));
-      rectsFor(e.page).rects.push(editBand(e, charsCache.get(e.page)));
-    }
+    // Edited spans: original glyphs removed exactly (MuPDF); the replacements are drawn below with
+    // pdf-lib, in the span's own font where it has the glyphs (its resource is already on the page).
+    const itemsByPage = applySpanEdits(doc, edits);
     // Whiteout really removes what is under it (text and image pixels), not just covers it.
     for (const o of objects) {
       if (o.type !== "whiteout") continue;
       rectsFor(o.page).whiteouts.push([o.x, o.y, o.x + o.w, o.y + o.h]);
     }
-    // Two passes so edit bands never touch image pixels (e.g. text over a photo).
-    const redact = (page, list, imageMethod) => {
-      if (!list.length) return;
-      for (const r of list) page.createAnnotation("Redact").setRect(r);
-      page.applyRedactions(false, imageMethod, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE);
-    };
-    for (const [p, { rects, whiteouts }] of byPage) {
+    for (const [p, { whiteouts }] of byPage) {
       const page = doc.loadPage(p);
-      redact(page, rects, mupdf.PDFPage.REDACT_IMAGE_NONE);
-      redact(page, whiteouts, mupdf.PDFPage.REDACT_IMAGE_PIXELS);
+      for (const r of whiteouts) page.createAnnotation("Redact").setRect(r);
+      page.applyRedactions(false, mupdf.PDFPage.REDACT_IMAGE_PIXELS, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE);
     }
 
     // Comments become standard PDF sticky notes.
@@ -577,28 +664,6 @@ app.post("/api/doc/:id/save", async (req, res) => {
       const subset = !file.startsWith("NotoSansSymbols2");
       if (!embedded.has(file)) embedded.set(file, await pdf.embedFont(loadFont(file).bytes, { subset }));
       return embedded.get(file);
-    };
-    // Split a line into runs, each drawn with a font that has its glyphs.
-    const fontRuns = (line, family, bold, italic) => {
-      const primary = fontFile(family, bold, italic);
-      // Some families (e.g. Georgia) lack Vietnamese; borrow from Times/Arial of the same style first.
-      const latin = fontFile(SERIF_FAMILIES.has(family) ? "serif" : "sans", bold, italic);
-      const candidates = [primary, latin, ...FALLBACK_FILES.map((f) => f[bold ? 1 : 0])].filter((f) => loadFont(f));
-      const runs = [];
-      for (const ch of line) {
-        const cp = ch.codePointAt(0);
-        let file = primary;
-        if (!/\s/.test(ch)) {
-          file = candidates.find((f) => loadFont(f).fk.hasGlyphForCodePoint(cp));
-          if (!file && IGNORABLE.test(ch)) continue;
-          file ||= primary;
-        }
-        // keep spaces in the current run
-        if (/\s/.test(ch) && runs.length) file = runs[runs.length - 1].file;
-        if (runs.length && runs[runs.length - 1].file === file) runs[runs.length - 1].text += ch;
-        else runs.push({ file, text: ch });
-      }
-      return runs;
     };
     const plPages = pdf.getPages();
     const mappers = new Map();
@@ -654,9 +719,18 @@ app.post("/api/doc/:id/save", async (req, res) => {
       }
     };
 
-    for (const e of edits) {
-      if (!e.text) continue;
-      await drawTextLines(e.page, e.text, e.origin[0], e.origin[1], e);
+    for (const [p, items] of itemsByPage) {
+      if (!items.length) continue;
+      const leaf = plPages[p].node;
+      leaf.normalize(); // wraps the existing content in q/Q
+      let ops = "";
+      for (const it of items) {
+        if (it.raw) { ops += it.raw + "\n"; continue; }
+        const font = await embed(it.run.file);
+        const nm = leaf.newFontDictionary("PSL", font.ref).asString().slice(1);
+        ops += runOps(it, nm, font.encodeText(it.run.text).toString()) + "\n";
+      }
+      leaf.addContentStream(pdf.context.register(pdf.context.flateStream("q\n" + ops + "Q\n")));
     }
 
     for (const o of objects) {

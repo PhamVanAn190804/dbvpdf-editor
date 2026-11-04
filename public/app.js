@@ -164,28 +164,38 @@ function updateStatus() {
 
 // ---------- page images ----------
 
-// Pages with edited spans are rendered by the server with the original glyphs removed exactly as
-// on export, so the preview needs no white box (which would also hide dotted lines, rules, etc.).
-// Until that image arrives, edited spans mask only their original glyph area (.span.masked).
+// Pages with edited spans are rendered by the server exactly as on export: original glyphs removed
+// one by one (dotted leaders and other overlapping text stay) and the new text drawn in the span's own
+// font. The HTML overlay only shows text while it is being typed or until that image arrives.
+// The span being typed into is rendered removed, so the overlay text never doubles the original.
 const previewCache = new Map(); // "doc|src|scale|edits" -> object URL
+let editingSpanId = null;
+const previewEdit = (e) => ({
+  bbox: e.bbox, origin: e.origin, origSize: e.origSize ?? e.size, size: e.size, text: e.text, family: e.family,
+  bold: e.bold, italic: e.italic, underline: e.underline, color: e.color, fontName: e.fontName, keepFont: e.keepFont,
+});
 function pageEdits(src) {
-  const ids = [], edits = [];
-  for (const [id, e] of Object.entries(state.edits)) {
-    if (e.page !== src) continue;
-    ids.push(id);
-    edits.push({ bbox: e.bbox, origin: e.origin, size: e.origSize ?? e.size, origSize: e.origSize ?? e.size });
+  const edits = [], rendered = new Map();
+  const entries = Object.entries(state.edits).filter(([, e]) => e.page === src);
+  const editing = editingSpanId !== null && spanPage(editingSpanId) === src ? findSpan(editingSpanId) : null;
+  if (editing && !state.edits[editing.id]) entries.push([editing.id, { ...spanEditBase(editing), ...spanView(editing), keepFont: true }]);
+  for (const [id, e] of entries) {
+    const pe = previewEdit(e);
+    if (id === editingSpanId) pe.text = "";
+    edits.push(pe);
+    rendered.set(id, JSON.stringify(pe));
   }
-  return { ids, edits };
+  return { edits, rendered };
 }
 async function loadPageImage(img) {
   const src = Number(img.dataset.src);
-  const { ids, edits } = pageEdits(src);
+  const { edits, rendered } = pageEdits(src);
   const key = JSON.stringify(edits);
   if (img.dataset.key === key) return syncMasks(img);
   img.dataset.key = key;
   const url = `/api/doc/${state.doc.id}/page/${src}?scale=${img.dataset.scale}`;
   const show = (u) => {
-    img.onload = () => { img._clean = new Set(ids); syncMasks(img); };
+    img.onload = () => { img._rendered = rendered; syncMasks(img); };
     img.src = u;
   };
   if (!edits.length) return show(url);
@@ -210,18 +220,24 @@ async function loadPageImage(img) {
     if (img.dataset.key === key) toast("Không cập nhật được hình xem trước của trang.", true);
   }
 }
-// Edited spans whose glyphs the current page image still shows get a mask over the original area.
+// The overlay shows an edited span's text only while the page image does not show it yet.
+function spanRendered(el, img) {
+  const e = state.edits[el.dataset.id];
+  return !!e && img?._rendered?.get(el.dataset.id) === JSON.stringify(previewEdit(e));
+}
 function syncMasks(img) {
   const layer = img.parentElement?.querySelector(".layer");
   if (!layer) return;
-  for (const el of layer.querySelectorAll(".span")) {
-    el.classList.toggle("masked", el.classList.contains("edited") && !img._clean?.has(el.dataset.id));
-  }
+  for (const el of layer.querySelectorAll(".span")) syncSpanInk(el, img);
+}
+function syncSpanInk(el, img = el.closest(".page-inner")?.querySelector("img")) {
+  const live = el.isContentEditable || (el.classList.contains("edited") && !spanRendered(el, img));
+  el.classList.toggle("live", live);
 }
 let previewTimer = null;
-function schedulePagePreviews() {
+function schedulePagePreviews(delay = 250) {
   clearTimeout(previewTimer);
-  previewTimer = setTimeout(() => pagesEl.querySelectorAll(".page-inner > img").forEach((img) => loadPageImage(img)), 250);
+  previewTimer = setTimeout(() => pagesEl.querySelectorAll(".page-inner > img").forEach((img) => loadPageImage(img)), delay);
 }
 
 // ---------- span edits ----------
@@ -232,13 +248,16 @@ function spanView(span) {
     ? { text: e.text, size: e.size, family: e.family, bold: e.bold, italic: e.italic, underline: e.underline, color: e.color }
     : { text: span.text, size: span.size, family: span.family, bold: span.bold, italic: span.italic, underline: false, color: rgbToHex(span.color) };
 }
+// keepFont: family and style untouched, so the server draws the new text with the span's embedded font.
+const spanEditBase = (span) => ({ page: spanPage(span.id), bbox: span.bbox, origin: span.origin, origSize: span.size, fontName: span.fontName });
 function setEdit(span, patch) {
   const next = { ...spanView(span), ...patch };
   const unchanged =
     next.text === span.text && next.size === span.size && next.family === span.family && next.bold === span.bold &&
     next.italic === span.italic && !next.underline && next.color === rgbToHex(span.color);
+  const keepFont = next.family === span.family && next.bold === span.bold && next.italic === span.italic;
   if (unchanged) delete state.edits[span.id];
-  else state.edits[span.id] = { page: spanPage(span.id), bbox: span.bbox, origin: span.origin, origSize: span.size, ...next };
+  else state.edits[span.id] = { ...spanEditBase(span), ...next, keepFont };
 }
 
 // ---------- upload / documents ----------
@@ -422,7 +441,6 @@ function renderSpan(s) {
     left: s.bbox[0] * z + "px", top: s.bbox[1] * z + "px",
     minWidth: (s.bbox[2] - s.bbox[0]) * z + "px", height: h + "px", lineHeight: h + "px",
   });
-  el.style.setProperty("--orig-w", (s.bbox[2] - s.bbox[0]) * z + "px");
   if (state.edits[s.id]) el.classList.add("edited");
   applyTextStyle(el, v);
   el.textContent = v.text;
@@ -448,6 +466,7 @@ function renderSpan(s) {
   });
   el.addEventListener("blur", (e) => {
     el.contentEditable = "false";
+    if (editingSpanId === s.id) { editingSpanId = null; schedulePagePreviews(0); }
     el.classList.toggle("edited", !!state.edits[s.id]);
     applyTextStyle(el, spanView(s));
     if (JSON.stringify(state.edits[s.id] || null) !== el._before) {
@@ -464,12 +483,15 @@ function renderSpan(s) {
 }
 
 function startEditSpan(el, s) {
+  editingSpanId = s.id;
+  schedulePagePreviews(0); // page image without this span's glyphs, under the text being typed
   el._snap = snapshot();
   el._before = JSON.stringify(state.edits[s.id] || null);
   select({ kind: "span", id: s.id });
   el.classList.add("edited");
   applyTextStyle(el, spanView(s));
   el.contentEditable = "true";
+  syncSpanInk(el);
   el.focus();
   const r = document.createRange();
   r.selectNodeContents(el);
@@ -488,10 +510,7 @@ function applyTextStyle(el, v) {
   el.style.textDecoration = v.underline ? "underline" : "none";
   if (v.align) el.style.textAlign = v.align;
   el.style.color = el.classList.contains("edited") || el.classList.contains("obj") ? v.color : "";
-  if (el.classList.contains("span")) {
-    const img = el.closest(".page-inner")?.querySelector("img");
-    el.classList.toggle("masked", el.classList.contains("edited") && !img?._clean?.has(el.dataset.id));
-  }
+  if (el.classList.contains("span")) syncSpanInk(el);
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";

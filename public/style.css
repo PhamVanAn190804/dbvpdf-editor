@@ -203,11 +203,9 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .layer.tool-text .span { cursor: text; }
 .layer.tool-shape .span, .layer.tool-comment .span { pointer-events: none; }
 .span:hover { box-shadow: 0 0 0 1px var(--accent); background: rgba(26, 111, 224, .05); }
-/* Covers the original glyphs only until the server re-renders the page without them. */
-.span.edited { z-index: 0; }
-.span.masked::before {
-  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: var(--orig-w); background: #fff; z-index: -1;
-}
+/* The page image (rendered by the server) shows edited text; the overlay text is visible only while
+   typing or until the re-rendered image arrives. No white box: it would hide dotted leaders and backgrounds. */
+.span.edited:not(.live) { color: transparent !important; }
 .span[contenteditable="true"] { cursor: text; }
 
 .selected { outline: 1.5px solid var(--accent); outline-offset: 2px; }
