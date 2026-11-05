@@ -205,7 +205,10 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .span:hover { box-shadow: 0 0 0 1px var(--accent); background: rgba(26, 111, 224, .05); }
 /* The page image (rendered by the server) shows edited text; the overlay text is visible only while
    typing or until the re-rendered image arrives. No white box: it would hide dotted leaders and backgrounds. */
-.span.edited:not(.live) { color: transparent !important; }
+.span:not(.live) { color: transparent !important; }
+/* Live text over glyphs the image still shows (original or an older edit): hide those until the
+   re-rendered image arrives, so the old and new text never appear on top of each other. */
+.span.live.mask { background: #fff; }
 .span[contenteditable="true"] { cursor: text; }
 
 .selected { outline: 1.5px solid var(--accent); outline-offset: 2px; }
@@ -341,7 +344,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .saved-sig img { height: 100%; display: block; }
 .saved-sig .del { position: absolute; top: -7px; right: -7px; width: 18px; height: 18px; border-radius: 50%; border: none; background: var(--text); color: #fff; font-size: 11px; line-height: 18px; cursor: pointer; padding: 0; }
 
-.busy { position: fixed; inset: 0; z-index: 70; background: rgba(255,255,255,.7); display: flex; flex-direction: column; gap: 12px; align-items: center; justify-content: center; font-weight: 500; }
+.busy { position: fixed; inset: 0; z-index: 70; background: rgba(15,23,42,.12); display: flex; flex-direction: column; gap: 12px; align-items: center; justify-content: center; font-weight: 500; }
 .spinner { width: 36px; height: 36px; border: 3px solid var(--accent-soft); border-top-color: var(--accent); border-radius: 50%; animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .toast { position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); z-index: 80; background: #111827; color: #fff; padding: 10px 16px; border-radius: 8px; max-width: min(520px, 90vw); box-shadow: var(--shadow-pop); }

@@ -81,9 +81,12 @@ function toast(msg, isErr = false) {
   clearTimeout(toast._t);
   toast._t = setTimeout(() => (t.hidden = true), isErr ? 5000 : 2600);
 }
+// Shown only if the work takes a moment, so quick actions never flash an overlay over the page.
 function busy(on, text = "Đang xử lý…") {
-  $("#busy").hidden = !on;
+  clearTimeout(busy._t);
   $("#busy-text").textContent = text;
+  if (!on) $("#busy").hidden = true;
+  else busy._t = setTimeout(() => ($("#busy").hidden = false), 200);
 }
 
 const origCount = () => state.doc.pages.length;
@@ -183,19 +186,23 @@ function pageEdits(src) {
     const pe = previewEdit(e);
     if (id === editingSpanId) pe.text = "";
     edits.push(pe);
-    rendered.set(id, JSON.stringify(pe));
+    // key: what the image shows for this span; removed: the image has no glyphs there.
+    rendered.set(id, { key: id === editingSpanId ? "editing" : JSON.stringify(pe), removed: !pe.text });
   }
   return { edits, rendered };
 }
 async function loadPageImage(img) {
   const src = Number(img.dataset.src);
   const { edits, rendered } = pageEdits(src);
-  const key = JSON.stringify(edits);
+  const key = img.dataset.scale + "|" + JSON.stringify(edits);
   if (img.dataset.key === key) return syncMasks(img);
   img.dataset.key = key;
+  syncMasks(img); // mask stale glyphs right away; the new image follows
   const url = `/api/doc/${state.doc.id}/page/${src}?scale=${img.dataset.scale}`;
   const show = (u) => {
-    img.onload = () => { img._rendered = rendered; syncMasks(img); };
+    const done = () => { img._rendered = rendered; syncMasks(img); };
+    if (img.complete && img.naturalWidth && img.src === new URL(u, location.href).href) return done();
+    img.onload = done;
     img.src = u;
   };
   if (!edits.length) return show(url);
@@ -213,29 +220,33 @@ async function loadPageImage(img) {
     if (previewCache.size > 40) {
       const [oldKey, oldUrl] = previewCache.entries().next().value;
       previewCache.delete(oldKey);
-      URL.revokeObjectURL(oldUrl);
+      // An image still on screen keeps its URL alive (re-rendered pages reuse that element).
+      if (!pagesEl.querySelector(`img[src="${oldUrl}"]`)) URL.revokeObjectURL(oldUrl);
     }
     if (img.dataset.key === key) show(objUrl); // skip if a newer request superseded this one
   } catch {
     if (img.dataset.key === key) toast("Không cập nhật được hình xem trước của trang.", true);
   }
 }
-// The overlay shows an edited span's text only while the page image does not show it yet.
-function spanRendered(el, img) {
-  const e = state.edits[el.dataset.id];
-  return !!e && img?._rendered?.get(el.dataset.id) === JSON.stringify(previewEdit(e));
-}
+// The overlay shows a span's current text whenever the page image does not show it (while typing, or
+// until the re-rendered image arrives). If the image still has other glyphs there (original text, or an
+// older edit), the overlay also masks them so the two never overlap.
 function syncMasks(img) {
   const layer = img.parentElement?.querySelector(".layer");
   if (!layer) return;
   for (const el of layer.querySelectorAll(".span")) syncSpanInk(el, img);
 }
 function syncSpanInk(el, img = el.closest(".page-inner")?.querySelector("img")) {
-  const live = el.isContentEditable || (el.classList.contains("edited") && !spanRendered(el, img));
+  const id = el.dataset.id;
+  const shown = img?._rendered?.get(id); // undefined: the image shows the original glyphs
+  const e = state.edits[id];
+  const want = e ? JSON.stringify(previewEdit(e)) : undefined;
+  const live = el.isContentEditable || shown?.key !== want;
   el.classList.toggle("live", live);
+  el.classList.toggle("mask", live && !shown?.removed);
 }
 let previewTimer = null;
-function schedulePagePreviews(delay = 250) {
+function schedulePagePreviews(delay = 60) {
   clearTimeout(previewTimer);
   previewTimer = setTimeout(() => pagesEl.querySelectorAll(".page-inner > img").forEach((img) => loadPageImage(img)), delay);
 }
@@ -350,8 +361,33 @@ function renderAll() {
   updateStatus();
 }
 
+// Text overlays are built only for pages near the viewport: a long document has thousands of spans,
+// and building them all made every re-render (undo, redo, zoom, page ops) take hundreds of ms.
+const spanIO = new IntersectionObserver((entries) => {
+  for (const en of entries) if (en.isIntersecting) fillSpans(en.target);
+}, { root: scroller, rootMargin: "1500px 0px" });
+function fillSpans(layer) {
+  spanIO.unobserve(layer);
+  if (layer.dataset.filled) return;
+  layer.dataset.filled = "1";
+  const src = Number(layer.dataset.src);
+  const frag = document.createDocumentFragment();
+  pageInfo(src).spans.forEach((s) => frag.appendChild(renderSpan(s)));
+  layer.prepend(frag); // below the added objects
+  const img = layer.parentElement?.querySelector("img");
+  if (img) syncMasks(img);
+  if (state.selected?.kind === "span" && spanPage(state.selected.id) === src) markSelected();
+}
+
 function renderPages() {
   const keep = scroller.scrollHeight > scroller.clientHeight ? scroller.scrollTop / scroller.scrollHeight : 0;
+  // Keep the current page images: the browser shows them (scaled) until the new render arrives.
+  const oldImgs = new Map();
+  if (pagesEl.dataset.doc === state.doc.id) {
+    for (const im of pagesEl.querySelectorAll(".page-inner > img")) oldImgs.set(im.dataset.src, im);
+  }
+  pagesEl.dataset.doc = state.doc.id;
+  spanIO.disconnect();
   pagesEl.innerHTML = "";
   const z = state.zoom;
   const renderScale = Math.min(4, z * (window.devicePixelRatio || 1));
@@ -373,7 +409,8 @@ function renderPages() {
     inner.style.transform = `translate(-50%, -50%) rotate(${rotate}deg)`;
 
     if (!info.blank) {
-      const img = document.createElement("img");
+      const img = oldImgs.get(String(src)) || document.createElement("img");
+      oldImgs.delete(String(src));
       img.loading = "lazy";
       img.alt = `Trang ${idx + 1}`;
       img.dataset.src = src;
@@ -389,7 +426,7 @@ function renderPages() {
     const layer = document.createElement("div");
     layer.className = "layer tool-" + state.tool;
     layer.dataset.src = src;
-    info.spans.forEach((s) => layer.appendChild(renderSpan(s)));
+    if (info.spans.length) spanIO.observe(layer);
     state.objects.filter((o) => o.page === src).forEach((o) => layer.appendChild(renderObj(o)));
     bindLayer(layer, src);
     inner.appendChild(layer);
@@ -399,11 +436,24 @@ function renderPages() {
     pagesEl.appendChild(wrap);
   });
   scroller.scrollTop = keep * scroller.scrollHeight;
+  // Pages on screen get their text right away (the observer would add it a frame later).
+  const view = scroller.getBoundingClientRect();
+  for (const layer of pagesEl.querySelectorAll(".layer")) {
+    const r = layer.getBoundingClientRect();
+    if (r.bottom > view.top - 200 && r.top < view.bottom + 200) fillSpans(layer);
+  }
   if (state.selected) markSelected();
 }
 
 function renderThumbs() {
   const box = $("#thumbs");
+  // Thumbnails show the original pages, so they only change with the page list itself.
+  const sig = JSON.stringify([state.doc.id, state.order, state.blanks]);
+  if (box.dataset.sig === sig) {
+    $$(".thumb", box).forEach((t, i) => t.classList.toggle("current", i === state.current));
+    return;
+  }
+  box.dataset.sig = sig;
   box.innerHTML = "";
   const BW = 160, BH = 186;
   state.order.forEach(({ src, rotate }, idx) => {
@@ -509,7 +559,7 @@ function applyTextStyle(el, v) {
   el.style.fontStyle = v.italic ? "italic" : "normal";
   el.style.textDecoration = v.underline ? "underline" : "none";
   if (v.align) el.style.textAlign = v.align;
-  el.style.color = el.classList.contains("edited") || el.classList.contains("obj") ? v.color : "";
+  el.style.color = v.color;
   if (el.classList.contains("span")) syncSpanInk(el);
 }
 

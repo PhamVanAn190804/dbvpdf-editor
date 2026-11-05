@@ -3,6 +3,7 @@ import multer from "multer";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import * as mupdf from "mupdf";
 import { PDFDocument, rgb, degrees } from "pdf-lib";
@@ -81,6 +82,14 @@ function fontFile(family, bold, italic) {
 // In-memory document store: id -> { bytes, name, lastAccess }
 const docs = new Map();
 const MAX_TOTAL_BYTES = Number(process.env.MAX_TOTAL_BYTES) || 1024 * 1024 * 1024;
+// A parsed MuPDF document is kept per upload for read-only page renders (no re-parse per image).
+function dropDoc(id) {
+  const d = docs.get(id);
+  if (!d) return;
+  docs.delete(id);
+  try { d.mdoc?.destroy?.(); } catch { /* already gone */ }
+  d.mdoc = null;
+}
 function storeDoc(id, doc) {
   docs.set(id, doc);
   let total = 0;
@@ -89,13 +98,13 @@ function storeDoc(id, doc) {
   const byAge = [...docs.entries()].sort((a, b) => a[1].lastAccess - b[1].lastAccess);
   for (const [oldId, d] of byAge) {
     if (total <= MAX_TOTAL_BYTES || oldId === id) break;
-    docs.delete(oldId);
+    dropDoc(oldId);
     total -= d.bytes.length;
   }
 }
 setInterval(() => {
   const now = Date.now();
-  for (const [id, d] of docs) if (now - d.lastAccess > DOC_TTL_MS) docs.delete(id);
+  for (const [id, d] of docs) if (now - d.lastAccess > DOC_TTL_MS) dropDoc(id);
 }, 5 * 60 * 1000).unref();
 
 function getDoc(req, res) {
@@ -141,11 +150,23 @@ function colorToRgb(color) {
   return color.slice(0, 3);
 }
 
-function extractSpans(page, pageIndex) {
+// fontInfo: cache of classifyFont() by MuPDF font pointer, shared across the pages of one document
+// (every character otherwise costs five WASM calls plus the name regexes).
+const quadBox = (q) => [
+  Math.min(q[0], q[2], q[4], q[6]), Math.min(q[1], q[3], q[5], q[7]),
+  Math.max(q[0], q[2], q[4], q[6]), Math.max(q[1], q[3], q[5], q[7]),
+];
+
+function extractSpans(page, pageIndex, fontInfo = new Map()) {
   const stext = page.toStructuredText("preserve-whitespace");
   const spans = [];
   let cur = null;
   let lastX1 = null;
+  const classify = (font) => {
+    let info = fontInfo.get(font.pointer);
+    if (!info) fontInfo.set(font.pointer, (info = classifyFont(font)));
+    return info;
+  };
 
   const flush = () => {
     if (cur && cur.text.trim()) {
@@ -163,10 +184,8 @@ function extractSpans(page, pageIndex) {
       lastX1 = null;
     },
     onChar(c, origin, font, size, quad, color) {
-      const xs = [quad[0], quad[2], quad[4], quad[6]];
-      const ys = [quad[1], quad[3], quad[5], quad[7]];
-      const box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-      const info = classifyFont(font);
+      const box = quadBox(quad);
+      const info = classify(font);
       const rgbColor = colorToRgb(color).map((v) => Math.round(v * 1000) / 1000);
       const sameStyle =
         cur &&
@@ -277,20 +296,23 @@ app.post("/api/upload", uploadRateLimit, (req, res) => {
       const pages = [];
       const n = doc.countPages();
       if (n === 0) return res.status(400).json({ error: "Không đọc được file PDF: file bị hỏng hoặc không có trang nào." });
+      const fontInfo = new Map();
       for (let i = 0; i < n; i++) {
         const page = doc.loadPage(i);
         const [x0, y0, x1, y1] = page.getBounds();
-        pages.push({ width: x1 - x0, height: y1 - y0, spans: extractSpans(page, i) });
+        pages.push({ width: x1 - x0, height: y1 - y0, spans: extractSpans(page, i, fontInfo) });
         page.destroy?.();
       }
       const id = crypto.randomUUID();
       const name = Buffer.from(req.file.originalname, "latin1").toString("utf8");
-      storeDoc(id, { bytes, name, lastAccess: Date.now() });
+      // The parsed document stays open for the page renders that follow right away.
+      storeDoc(id, { bytes, name, lastAccess: Date.now(), mdoc: doc });
+      doc = null;
       res.json({ id, name, pages });
     } catch (e) {
       res.status(500).json({ error: "Lỗi khi phân tích PDF: " + e.message });
     } finally {
-      doc.destroy?.();
+      doc?.destroy?.();
     }
   });
 });
@@ -303,26 +325,77 @@ function renderPage(req, res) {
   const n = Number(req.params.n);
   const scale = Math.min(Math.max(Number(req.query.scale) || 1.5, 0.25), 4);
   const edits = Array.isArray(req.body?.edits) ? req.body.edits.slice(0, 5000) : [];
-  let doc;
+  // Edits change the document, so they get a fresh copy; plain renders reuse the parsed one.
+  let doc, own = false;
+  let page, pix;
   try {
-    doc = mupdf.Document.openDocument(d.bytes, "application/pdf");
+    if (edits.length) {
+      doc = mupdf.Document.openDocument(d.bytes, "application/pdf");
+      own = true;
+    } else {
+      d.mdoc ||= mupdf.Document.openDocument(d.bytes, "application/pdf");
+      doc = d.mdoc;
+    }
     if (!Number.isInteger(n) || n < 0 || n >= doc.countPages())
       return res.status(400).json({ error: "Số trang không hợp lệ." });
     const cleaned = edits.map((e) => cleanEdit({ ...e, page: n }, doc.countPages())).filter(Boolean);
-    let page = doc.loadPage(n);
-    if (cleaned.length) {
-      drawItemsMupdf(doc, n, applySpanEdits(doc, cleaned).get(n) || []);
-      page = doc.loadPage(n);
-    }
-    const pix = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
-    const png = pix.asPNG();
+    if (cleaned.length) drawItemsMupdf(doc, n, applySpanEdits(doc, cleaned).get(n) || []);
+    page = doc.loadPage(n);
+    pix = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
+    const png = encodePNG(pix);
     res.set("Content-Type", "image/png").set("Cache-Control", "private, max-age=3600");
-    res.send(Buffer.from(png));
+    res.send(png);
   } catch (e) {
     res.status(500).json({ error: "Không render được trang: " + e.message });
   } finally {
-    doc?.destroy?.();
+    pix?.destroy?.();
+    page?.destroy?.();
+    if (own) doc?.destroy?.();
   }
+}
+
+// PNG encoder using Node's native zlib: 2–3× faster than MuPDF's WASM asPNG() for page previews.
+const CRC_TABLE = new Int32Array(256).map((_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c;
+});
+function crc32(buf) {
+  let c = -1;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 255] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+}
+function pngChunk(type, data) {
+  const out = Buffer.allocUnsafe(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, "latin1");
+  data.copy(out, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+  return out;
+}
+function encodePNG(pix) {
+  const w = pix.getWidth(), h = pix.getHeight(), stride = pix.getStride(), n = pix.getNumberOfComponents();
+  if (n !== 3 && n !== 4) return Buffer.from(pix.asPNG());
+  const px = pix.getPixels();
+  const row = w * n;
+  const raw = Buffer.allocUnsafe((row + 1) * h);
+  for (let y = 0; y < h; y++) {
+    const o = y * (row + 1), s = y * stride;
+    raw[o] = 1; // "Sub" filter: long runs of identical pixels compress to almost nothing
+    for (let i = 0; i < n; i++) raw[o + 1 + i] = px[s + i];
+    for (let i = n; i < row; i++) raw[o + 1 + i] = (px[s + i] - px[s + i - n]) & 255;
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = n === 4 ? 6 : 2;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", zlib.deflateSync(raw, { level: 3 })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 app.get("/api/doc/:id/page/:n", renderPage);
 app.post("/api/doc/:id/page/:n", renderPage);
