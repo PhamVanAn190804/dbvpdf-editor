@@ -683,7 +683,7 @@ function applyTextStyle(el, v) {
   if (el.classList.contains("span")) {
     // Anchor the overlay like the export: longer right-aligned text grows to the left, centred both ways.
     const s = findSpan(el.dataset.id);
-    if (s) {
+    if (s && !s.dir) {
       const z = state.zoom, a = v.align || "left";
       const x = a === "right" ? s.bbox[2] : a === "center" ? (s.bbox[0] + s.bbox[2]) / 2 : s.bbox[0];
       el.style.left = x * z + "px";
@@ -920,7 +920,7 @@ function renderPanel() {
     html = `
       <div class="p-head"><div><h4>Văn bản</h4><p>${editing ? "Đang chỉnh sửa nội dung" : isSpan ? "Văn bản gốc trong PDF" : "Hộp văn bản mới"}</p></div>
         <button class="icon-btn danger" data-act="delete" title="Xoá (Delete)">${icon("trash")}</button></div>
-      ${textControls(t.v, isSpan)}
+      ${textControls(t.v, isSpan, null, !(isSpan && t.span.dir))}
       ${isSpan && state.edits[t.span.id] ? `<button class="btn outline" data-act="reset" style="width:100%">Khôi phục văn bản gốc</button>` : ""}
       ${isSpan && !editing ? `<button class="btn primary" data-act="edit" style="width:100%;margin-top:8px">Sửa nội dung</button>` : ""}
       ${tipBox("Mẹo nhanh", isSpan ? "Nhấp đúp vào bất kỳ đoạn văn nào để chỉnh sửa trực tiếp trên trang. Enter để xong." : "Kéo chấm xanh ở góc để di chuyển hộp văn bản. Shift+Enter để xuống dòng.")}`;
@@ -964,7 +964,8 @@ function renderPanel() {
   bindPanel(body, t);
 }
 
-function textControls(v, isSpan, title = null) {
+// alignable: false for existing text that does not run left to right (rotated/vertical): alignment is ignored there.
+function textControls(v, isSpan, title = null, alignable = true) {
   const fonts = state.fonts.map((f) => `<option value="${f.id}" ${f.id === v.family ? "selected" : ""}>${esc(f.label)}</option>`).join("");
   const alignIcon = { left: "align-left", center: "align-center", right: "align-right" }[v.align || "left"];
   return `
@@ -979,7 +980,7 @@ function textControls(v, isSpan, title = null) {
         <button class="sq ${v.bold ? "on" : ""}" data-toggle="bold" title="Đậm (Ctrl+B)"><b>B</b></button>
         <button class="sq ${v.italic ? "on" : ""}" data-toggle="italic" title="Nghiêng (Ctrl+I)"><i style="font-family:serif">I</i></button>
         <button class="sq ${v.underline ? "on" : ""}" data-toggle="underline" title="Gạch chân (Ctrl+U)"><u>U</u></button>
-        <button class="sq" data-act="align" title="${isSpan ? "Căn lề: trái (giữ điểm đầu), giữa, phải (giữ mép phải, vd. số tiền trước chữ “đồng”)" : "Căn lề"}">${icon(alignIcon)}</button>
+        <button class="sq" data-act="align" title="${!alignable ? "Không căn lề được chữ xoay hoặc chữ dọc" : isSpan ? "Căn lề: trái (giữ điểm đầu), giữa, phải (giữ mép phải, vd. số tiền trước chữ “đồng”)" : "Căn lề"}" ${alignable ? "" : "disabled"}>${icon(alignIcon)}</button>
       </div></div>
     <div class="p-group"><span class="p-label">Màu văn bản</span>${colorRow("color", v.color)}</div>`;
 }

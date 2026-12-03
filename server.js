@@ -178,10 +178,14 @@ function extractSpans(page, pageIndex, fontInfo = new Map()) {
     cur = null;
   };
 
+  let lineDir = null; // set for lines that do not run left to right on the page
   stext.walk({
-    beginLine() {
+    beginLine(bbox, wmode, dir) {
       flush();
       lastX1 = null;
+      const len = dir ? Math.hypot(dir[0], dir[1]) : 0;
+      lineDir = len && (Math.abs(dir[1]) / len > 1e-3 || dir[0] < 0)
+        ? [Math.round((dir[0] / len) * 1000) / 1000, Math.round((dir[1] / len) * 1000) / 1000] : null;
     },
     onChar(c, origin, font, size, quad, color) {
       const box = quadBox(quad);
@@ -210,6 +214,7 @@ function extractSpans(page, pageIndex, fontInfo = new Map()) {
           bold: info.bold,
           italic: info.italic,
           color: rgbColor,
+          ...(lineDir && { dir: lineDir }), // rotated/vertical text: alignment does not apply
         };
       }
       cur.text += c;

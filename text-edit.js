@@ -566,19 +566,27 @@ function walkStream(ctx, bytes, resources, ctm, depth) {
 function targetsFor(page, edits) {
   const chars = [];
   const stext = page.toStructuredText("preserve-whitespace");
+  let dir = [1, 0];
   stext.walk({
+    beginLine(bbox, wmode, d) {
+      dir = d && Math.hypot(d[0], d[1]) > 0 ? [d[0] / Math.hypot(d[0], d[1]), d[1] / Math.hypot(d[0], d[1])] : [1, 0];
+    },
     onChar(c, origin, font, size, quad) {
       const xs = [quad[0], quad[2], quad[4], quad[6]];
       const ys = [quad[1], quad[3], quad[5], quad[7]];
-      chars.push({ c, x: origin[0], y: origin[1], font: font.getName().replace(SUBSET, ""), box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] });
+      chars.push({ c, x: origin[0], y: origin[1], dir, font: font.getName().replace(SUBSET, ""), box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] });
     },
   });
   stext.destroy?.();
   return edits.map((e) => {
-    const [x0, , x1] = e.bbox;
-    const own = chars.filter(
-      (ch) => Math.abs(ch.y - e.origin[1]) < 0.5 && ch.box[0] >= x0 - 0.5 && ch.box[2] <= x1 + 0.5 && (!e.fontName || ch.font === e.fontName)
-    );
+    const [x0, y0, x1, y1] = e.bbox;
+    // A span's characters lie inside its box, on its baseline: the line through the span's origin
+    // along the text direction (horizontal for most text, but rotated text runs any way).
+    const own = chars.filter((ch) => {
+      const offLine = Math.abs((ch.x - e.origin[0]) * ch.dir[1] - (ch.y - e.origin[1]) * ch.dir[0]);
+      return offLine < 0.5 && ch.box[0] >= x0 - 0.5 && ch.box[2] <= x1 + 0.5 && ch.box[1] >= y0 - 0.5 && ch.box[3] <= y1 + 0.5 &&
+        (!e.fontName || ch.font === e.fontName);
+    });
     return own.map((ch, i) => ({ ...ch, index: i, hits: [] }));
   });
 }
@@ -774,7 +782,7 @@ export function applyTextEdits(doc, pageIndex, edits, opts) {
       const [dx, dy] = [frame[0] * pageCtm[0] + frame[1] * pageCtm[2], frame[0] * pageCtm[1] + frame[1] * pageCtm[3]];
       const unit = Math.hypot(dx, dy); // page-space length of one frame unit along the line
       // The span box gives the original width only for text running horizontally on the page.
-      if (unit > 0 && Math.abs(dy) < 1e-3 * unit) {
+      if (unit > 0 && Math.abs(dy) < 1e-3 * unit && dx > 0) {
         const origWidth = (e.bbox[2] - e.bbox[0]) / unit;
         x = (origWidth - total) * (e.align === "right" ? 1 : 0.5);
       }
