@@ -1,3 +1,4 @@
+import { withSpans } from "./upload-tests.mjs";
 // Preview of an edited span must remove only its glyphs: dotted leaders on the same line stay visible.
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import * as mupdf from "mupdf";
@@ -13,7 +14,7 @@ const bytes = await pdf.save();
 
 const fd = new FormData();
 fd.append("file", new Blob([bytes], { type: "application/pdf" }), "dots.pdf");
-const doc = await (await fetch(BASE + "/api/upload", { method: "POST", body: fd })).json();
+const doc = await withSpans(await (await fetch(BASE + "/api/upload", { method: "POST", body: fd })).json(), BASE);
 const span = doc.pages[0].spans.find((s) => s.text === "Nguyen");
 if (!span) throw new Error("span not found: " + JSON.stringify(doc.pages[0].spans.map((s) => s.text)));
 

@@ -3,6 +3,18 @@ import fs from "node:fs";
 const BASE = process.env.BASE || "http://localhost:3000";
 const FX = new URL("./fixtures/", import.meta.url);
 
+// The upload returns page sizes only; each page's text comes from /spans (fetched here in chunks).
+export async function withSpans(json, base = BASE) {
+  if (!json?.id || !Array.isArray(json.pages)) return json;
+  for (let from = 0; from < json.pages.length; from += 50) {
+    const to = Math.min(json.pages.length, from + 50);
+    const r = await fetch(`${base}/api/doc/${json.id}/spans?from=${from}&to=${to}`);
+    if (!r.ok) throw new Error("spans " + r.status + " " + (await r.text()));
+    for (const { n, spans } of (await r.json()).pages) json.pages[n].spans = spans;
+  }
+  return json;
+}
+
 export async function upload(name, { filename = name, field = "file", type = "application/pdf" } = {}) {
   const fd = new FormData();
   fd.append(field, new Blob([fs.readFileSync(new URL(name, FX))], { type }), filename);
@@ -11,7 +23,9 @@ export async function upload(name, { filename = name, field = "file", type = "ap
   const text = await res.text();
   let json;
   try { json = JSON.parse(text); } catch { json = { raw: text.slice(0, 200) }; }
-  return { status: res.status, ms: Date.now() - t, json };
+  const ms = Date.now() - t;
+  if (res.ok) await withSpans(json);
+  return { status: res.status, ms, json };
 }
 
 if (import.meta.url === `file:///${process.argv[1].replace(/\\/g, "/")}`) {

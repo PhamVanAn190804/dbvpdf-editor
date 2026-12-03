@@ -1,3 +1,4 @@
+import { withSpans } from "./upload-tests.mjs";
 // In-place span edits, modelled on filled-in certificates: the value sits in a form XObject, in an
 // embedded Type0 font, on a dotted leader whose glyph boxes fully contain the value's boxes.
 //  - shorter/longer replacements keep every dot (no blank gap where the old text was);
@@ -43,7 +44,7 @@ const bytes = await pdf.save();
 
 const fd = new FormData();
 fd.append("file", new Blob([bytes], { type: "application/pdf" }), "inplace.pdf");
-const up = await (await fetch(BASE + "/api/upload", { method: "POST", body: fd })).json();
+const up = await withSpans(await (await fetch(BASE + "/api/upload", { method: "POST", body: fd })).json(), BASE);
 const spans = up.pages[0].spans;
 const find = (t) => spans.find((s) => s.text === t);
 const hex = (c) => "#" + c.map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("");

@@ -293,14 +293,15 @@ app.post("/api/upload", uploadRateLimit, (req, res) => {
     try {
       if (doc.needsPassword())
         return res.status(400).json({ error: "PDF đang được bảo vệ bằng mật khẩu, chưa hỗ trợ." });
+      // Only page sizes here, so the pages can be shown right away. The text of each page (the slow
+      // part, and many MB of JSON for long documents) is fetched separately via /spans as needed.
       const pages = [];
       const n = doc.countPages();
       if (n === 0) return res.status(400).json({ error: "Không đọc được file PDF: file bị hỏng hoặc không có trang nào." });
-      const fontInfo = new Map();
       for (let i = 0; i < n; i++) {
         const page = doc.loadPage(i);
         const [x0, y0, x1, y1] = page.getBounds();
-        pages.push({ width: x1 - x0, height: y1 - y0, spans: extractSpans(page, i, fontInfo) });
+        pages.push({ width: x1 - x0, height: y1 - y0 });
         page.destroy?.();
       }
       const id = crypto.randomUUID();
@@ -397,6 +398,35 @@ function encodePNG(pix) {
     pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
+// Editable text of pages [from, to): { pages: [{ n, spans }] }, gzip-compressed when the client accepts it.
+app.get("/api/doc/:id/spans", (req, res) => {
+  const d = getDoc(req, res);
+  if (!d) return;
+  try {
+    d.mdoc ||= mupdf.Document.openDocument(d.bytes, "application/pdf");
+    const count = d.mdoc.countPages();
+    const from = toNum(req.query.from), to = Math.min(toNum(req.query.to), count, from + 50); // "" -> NaN, not 0
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || from >= count || to <= from)
+      return res.status(400).json({ error: "Khoảng trang không hợp lệ." });
+    d.fontInfo ||= new Map(); // font classification shared by every page of the document
+    const pages = [];
+    for (let i = from; i < to; i++) {
+      const page = d.mdoc.loadPage(i);
+      try {
+        pages.push({ n: i, spans: extractSpans(page, i, d.fontInfo) });
+      } finally {
+        page.destroy?.();
+      }
+    }
+    const json = Buffer.from(JSON.stringify({ pages }));
+    res.set("Content-Type", "application/json; charset=utf-8").set("Cache-Control", "private, max-age=3600").set("Vary", "Accept-Encoding");
+    if (/\bgzip\b/.test(req.headers["accept-encoding"] || "") && json.length > 1024) {
+      res.set("Content-Encoding", "gzip").send(zlib.gzipSync(json, { level: 4 }));
+    } else res.send(json);
+  } catch (e) {
+    res.status(500).json({ error: "Không đọc được chữ trên trang: " + e.message });
+  }
+});
 app.get("/api/doc/:id/page/:n", renderPage);
 app.post("/api/doc/:id/page/:n", renderPage);
 

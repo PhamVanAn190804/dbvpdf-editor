@@ -89,27 +89,83 @@ function busy(on, text = "Đang xử lý…") {
   else busy._t = setTimeout(() => ($("#busy").hidden = false), 200);
 }
 
+// ---------- page text, loaded after the upload ----------
+
+// The upload only returns page sizes; each page's editable text arrives in chunks: the pages on screen
+// first, the rest in the background (find & replace waits for all of it).
+const SPAN_CHUNK = 10;
+const spanChunks = new Map(); // doc object -> Map(chunk index -> promise)
+function loadSpanChunk(doc, k) {
+  if (!spanChunks.has(doc)) spanChunks.set(doc, new Map());
+  const chunks = spanChunks.get(doc);
+  if (!chunks.has(k)) {
+    const from = k * SPAN_CHUNK, to = Math.min(doc.pages.length, from + SPAN_CHUNK);
+    const get = () => fetch(`/api/doc/${doc.id}/spans?from=${from}&to=${to}`);
+    const p = (async () => {
+      const id = doc.id;
+      let res = await get();
+      if (res.status === 404 && state.doc === doc) { await reupload(id); res = await get(); }
+      if (!res.ok) throw new Error("Không tải được chữ trên trang.");
+      for (const { n, spans } of (await res.json()).pages) doc.pages[n].spans = spans;
+    })();
+    chunks.set(k, p);
+    p.catch(() => chunks.delete(k)); // allow a retry later
+  }
+  return chunks.get(k);
+}
+const pageSpansReady = (src) => src >= origCount() || !!state.doc.pages[src].spans;
+const ensurePageSpans = (src) => (pageSpansReady(src) ? Promise.resolve() : loadSpanChunk(state.doc, Math.floor(src / SPAN_CHUNK)));
+// Every page's text, one chunk at a time so page renders are never stuck behind a long batch.
+function loadAllSpans(doc = state.doc) {
+  doc._allSpans ||= (async () => {
+    for (let k = 0; k * SPAN_CHUNK < doc.pages.length; k++) {
+      if (state.doc !== doc) return; // another file was opened
+      await loadSpanChunk(doc, k);
+    }
+  })();
+  doc._allSpans.catch(() => { doc._allSpans = null; });
+  return doc._allSpans;
+}
+
 const origCount = () => state.doc.pages.length;
 function pageInfo(src) {
-  if (src < origCount()) return state.doc.pages[src];
+  if (src < origCount()) {
+    const p = state.doc.pages[src];
+    return p.spans ? p : { ...p, spans: [] }; // text not loaded yet
+  }
   const b = state.blanks[src - origCount()];
   return { width: b.w, height: b.h, spans: [], blank: true };
 }
 const spanPage = (id) => Number(id.slice(1, id.indexOf("s")));
-const findSpan = (id) => state.doc.pages[spanPage(id)]?.spans.find((s) => s.id === id);
+const findSpan = (id) => state.doc.pages[spanPage(id)]?.spans?.find((s) => s.id === id);
 const findObj = (id) => state.objects.find((o) => o.id === id);
 const orderIndexOf = (src) => state.order.findIndex((e) => e.src === src);
 
 // ---------- undo / redo / status ----------
 
-function snapshot() {
-  return JSON.stringify({
-    edits: state.edits, objects: state.objects, blanks: state.blanks, order: state.order,
-    textDefaults: state.textDefaults, shapeDefaults: state.shapeDefaults,
-  });
+// Image data URLs (often hundreds of KB each) are stored once and referenced by key in undo
+// snapshots; otherwise every undo step copied every image in the document.
+const imgKeys = new Map(), imgData = new Map();
+function internImg(url) {
+  let key = imgKeys.get(url);
+  if (!key) {
+    key = "@img" + imgKeys.size;
+    imgKeys.set(url, key);
+    imgData.set(key, url);
+  }
+  return key;
 }
+const snapState = () => ({
+  edits: state.edits, objects: state.objects, blanks: state.blanks, order: state.order,
+  textDefaults: state.textDefaults, shapeDefaults: state.shapeDefaults,
+});
+function snapshot() {
+  return JSON.stringify(snapState(), (k, v) => (k === "src" && typeof v === "string" && v.startsWith("data:") ? internImg(v) : v));
+}
+// Self-contained snapshot (images inlined) for drafts stored across sessions.
+const fullSnapshot = () => JSON.stringify(snapState());
 function restore(snap) {
-  Object.assign(state, JSON.parse(snap));
+  Object.assign(state, JSON.parse(snap, (k, v) => (k === "src" && typeof v === "string" && imgData.has(v) ? imgData.get(v) : v)));
   state.selected = null;
 }
 let lastUndoKey = null, lastUndoTime = 0;
@@ -198,9 +254,10 @@ async function loadPageImage(img) {
   if (img.dataset.key === key) return syncMasks(img);
   img.dataset.key = key;
   syncMasks(img); // mask stale glyphs right away; the new image follows
-  const url = `/api/doc/${state.doc.id}/page/${src}?scale=${img.dataset.scale}`;
+  const docId = state.doc.id;
+  const url = `/api/doc/${docId}/page/${src}?scale=${img.dataset.scale}`;
   const show = (u) => {
-    const done = () => { img._rendered = rendered; syncMasks(img); };
+    const done = () => { img._rendered = rendered; delete img.dataset.retried; syncMasks(img); };
     if (img.complete && img.naturalWidth && img.src === new URL(u, location.href).href) return done();
     img.onload = done;
     img.src = u;
@@ -211,7 +268,7 @@ async function loadPageImage(img) {
   try {
     let res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ edits }) });
     if (res.status === 404) {
-      await reupload();
+      await reupload(docId);
       res = await fetch(`/api/doc/${state.doc.id}/page/${src}?scale=${img.dataset.scale}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ edits }) });
     }
     if (!res.ok) throw new Error();
@@ -305,12 +362,17 @@ async function openFile(file, restoreSnap = null) {
     $("#filename-text").textContent = data.name;
     $("#btn-draft").disabled = $("#btn-export").disabled = $("#btn-add-page").disabled = $("#page-input").disabled = false;
     document.title = `${data.name} – PDF Studio`;
+    $("#find-result").textContent = "";
     setTool("select");
     if (state.zoomMode === "fit") state.zoom = fitZoom();
     renderAll();
     scroller.scrollTop = 0;
-    const spans = data.pages.reduce((n, p) => n + p.spans.length, 0);
-    if (!spans) toast("Không tìm thấy chữ có thể sửa (có thể là PDF scan). Bạn vẫn có thể thêm chữ, ảnh, chữ ký…");
+    // The pages are on screen already; their text keeps loading in the background.
+    loadAllSpans(data).then(() => {
+      if (state.doc !== data) return;
+      const spans = data.pages.reduce((n, p) => n + p.spans.length, 0);
+      if (!spans) toast("Không tìm thấy chữ có thể sửa (có thể là PDF scan). Bạn vẫn có thể thêm chữ, ảnh, chữ ký…");
+    }).catch(() => {});
   } catch (e) {
     showUploadError(e.message);
     toast(e.message, true);
@@ -326,8 +388,11 @@ function showUploadError(msg) {
 
 // The server forgets documents after a period of inactivity; re-send the original file.
 // Span ids are deterministic, so existing edits stay valid.
+const docIdOf = (url) => /\/api\/doc\/([^/]+)\//.exec(url || "")?.[1] ?? state.doc.id;
+// staleId: the id the failed request used; if the document was already re-sent since, nothing to do.
 let reuploading = null;
-function reupload() {
+function reupload(staleId = state.doc.id) {
+  if (staleId !== state.doc.id) return reuploading || Promise.resolve();
   reuploading ||= postFile(state.file)
     .then((data) => { state.doc.id = data.id; })
     .finally(() => (reuploading = null));
@@ -342,12 +407,36 @@ $("#btn-open").addEventListener("click", () => {
   if (state.status === "dirty" && !confirm("Bỏ các thay đổi chưa lưu và mở tệp khác?")) return;
   $("#file-input").click();
 });
-const dz = $("#dropzone");
-["dragenter", "dragover"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("drag"); }));
-["dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("drag"); }));
-dz.addEventListener("drop", (e) => openFile(e.dataTransfer.files[0]));
-window.addEventListener("dragover", (e) => e.preventDefault());
-window.addEventListener("drop", (e) => e.preventDefault());
+// Drop a file anywhere in the window, also while a document is open: a PDF opens it (replacing the
+// current one), a PNG/JPG is inserted as an image on the current page.
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+let dragDepth = 0;
+const endDrag = () => { dragDepth = 0; document.body.classList.remove("dragging"); };
+window.addEventListener("dragenter", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  document.body.classList.add("dragging");
+});
+window.addEventListener("dragleave", (e) => { if (hasFiles(e) && --dragDepth <= 0) endDrag(); });
+window.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  if (hasFiles(e)) e.dataTransfer.dropEffect = "copy";
+});
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  endDrag();
+  const files = [...(e.dataTransfer?.files || [])];
+  if (!files.length) return;
+  const pdf = files.find((f) => f.type === "application/pdf" || /\.pdf$/i.test(f.name));
+  const image = files.find(imageKind);
+  if (pdf) {
+    if (state.status === "dirty" && !confirm(`Bỏ các thay đổi chưa lưu và mở "${pdf.name}"?`)) return;
+    return openFile(pdf);
+  }
+  if (image && state.doc) return readImage(image, (src, img) => placeImage(src, img.naturalWidth, img.naturalHeight));
+  toast(state.doc ? "Chỉ hỗ trợ kéo thả tệp PDF hoặc ảnh PNG/JPG." : "Vui lòng chọn tệp PDF.", true);
+});
 
 // ---------- rendering ----------
 
@@ -369,8 +458,18 @@ const spanIO = new IntersectionObserver((entries) => {
 function fillSpans(layer) {
   spanIO.unobserve(layer);
   if (layer.dataset.filled) return;
-  layer.dataset.filled = "1";
   const src = Number(layer.dataset.src);
+  if (!pageSpansReady(src)) {
+    if (layer.dataset.loading) return;
+    layer.dataset.loading = "1";
+    // A re-render may replace this layer meanwhile; the new one is filled on its own.
+    ensurePageSpans(src)
+      .then(() => layer.isConnected && fillSpans(layer))
+      .catch((e) => layer.isConnected && toast(e.message, true))
+      .finally(() => delete layer.dataset.loading);
+    return;
+  }
+  layer.dataset.filled = "1";
   const frag = document.createDocumentFragment();
   pageInfo(src).spans.forEach((s) => frag.appendChild(renderSpan(s)));
   layer.prepend(frag); // below the added objects
@@ -419,14 +518,14 @@ function renderPages() {
         if (img.dataset.retried) return toast(`Không tải được hình trang ${idx + 1}.`, true);
         img.dataset.retried = "1";
         delete img.dataset.key;
-        reupload().then(() => loadPageImage(img)).catch((e) => toast(e.message, true));
+        reupload(docIdOf(img.src)).then(() => loadPageImage(img)).catch((e) => toast(e.message, true));
       };
       inner.appendChild(img);
     }
     const layer = document.createElement("div");
     layer.className = "layer tool-" + state.tool;
     layer.dataset.src = src;
-    if (info.spans.length) spanIO.observe(layer);
+    if (!info.blank) spanIO.observe(layer);
     state.objects.filter((o) => o.page === src).forEach((o) => layer.appendChild(renderObj(o)));
     bindLayer(layer, src);
     inner.appendChild(layer);
@@ -470,6 +569,15 @@ function renderThumbs() {
       </div></div>
       <div class="thumb-foot"><span>Trang ${idx + 1}${info.blank ? " · trắng" : ""}</span>
         <button class="icon-btn sm" title="Tuỳ chọn trang">${icon("more")}</button></div>`;
+    // The server forgets documents after an hour: lazy thumbnails loaded later would 404.
+    const timg = t.querySelector("img");
+    if (timg) timg.onerror = () => {
+      if (timg.dataset.retried) return;
+      timg.dataset.retried = "1";
+      reupload(docIdOf(timg.src))
+        .then(() => (timg.src = `/api/doc/${state.doc.id}/page/${src}?scale=${(s * 2).toFixed(3)}`))
+        .catch(() => {});
+    };
     t.addEventListener("click", (e) => {
       if (e.target.closest(".icon-btn")) return openPageMenu(e.target.closest(".icon-btn"), idx);
       goToPage(idx);
@@ -520,6 +628,8 @@ function renderSpan(s) {
     el.classList.toggle("edited", !!state.edits[s.id]);
     applyTextStyle(el, spanView(s));
     if (JSON.stringify(state.edits[s.id] || null) !== el._before) {
+      // The whole edit (typing plus any formatting applied meanwhile) is one undo step.
+      state.undo.length = Math.min(state.undo.length, el._undoLen ?? state.undo.length);
       state.undo.push(el._snap);
       state.redo = [];
       lastUndoKey = null;
@@ -537,6 +647,7 @@ function startEditSpan(el, s) {
   schedulePagePreviews(0); // page image without this span's glyphs, under the text being typed
   el._snap = snapshot();
   el._before = JSON.stringify(state.edits[s.id] || null);
+  el._undoLen = state.undo.length;
   select({ kind: "span", id: s.id });
   el.classList.add("edited");
   applyTextStyle(el, spanView(s));
@@ -598,11 +709,11 @@ function renderObj(o) {
     if (o.type !== "ink") {
       for (const end of [1, 2]) {
         const c = svgEl("circle", { class: "end", cx: o["x" + end] * z, cy: o["y" + end] * z, r: 5 });
-        c.addEventListener("mousedown", (e) => startEndDrag(e, o, end));
+        onPress(c, (e) => startEndDrag(e, o, end));
         svg.appendChild(c);
       }
     }
-    $(".hit", svg).addEventListener("mousedown", (e) => startDrag(e, o));
+    onPress($(".hit", svg), (e) => startDrag(e, o));
     el.appendChild(svg);
     return el;
   }
@@ -614,7 +725,7 @@ function renderObj(o) {
   if (o.type === "comment") {
     el.innerHTML = icon("comment");
     el.title = o.text || "Bình luận";
-    el.addEventListener("mousedown", (e) => startDrag(e, o));
+    onPress(el, (e) => startDrag(e, o));
     return el;
   }
 
@@ -628,21 +739,33 @@ function renderObj(o) {
     handle.contentEditable = "false";
     handle.title = "Kéo để di chuyển";
     el.appendChild(handle);
-    handle.addEventListener("mousedown", (e) => startDrag(e, o));
+    onPress(handle, (e) => startDrag(e, o));
     el.addEventListener("mousedown", (e) => {
       e.stopPropagation();
       if (state.selected?.id !== o.id) select({ kind: "obj", id: o.id });
     });
-    el.addEventListener("focus", () => { el._snap = snapshot(); el._before = o.text; });
+    // A new box arrives with _snap already set (the state before it existed), so creating and
+    // typing into it is a single undo step, and an abandoned empty box leaves no step behind.
+    el.addEventListener("focus", () => {
+      if (el._snap) return;
+      el._snap = snapshot();
+      el._before = o.text;
+      el._undoLen = state.undo.length;
+    });
     el.addEventListener("input", () => { o.text = textOf(el); });
     el.addEventListener("blur", () => {
-      if (!o.text.trim()) return removeObj(o.id, false);
-      if (o.text !== el._before && el._snap) {
-        state.undo.push(el._snap);
+      const snap = el._snap;
+      el._snap = null;
+      const empty = !o.text.trim();
+      const commit = snap && (empty ? !!el._before?.trim() : o.text !== el._before);
+      if (empty || commit) state.undo.length = Math.min(state.undo.length, el._undoLen ?? state.undo.length);
+      if (commit) {
+        state.undo.push(snap);
         state.redo = [];
         lastUndoKey = null;
         markDirty();
       }
+      if (empty) removeObj(o.id, false);
     });
     return el;
   }
@@ -665,8 +788,8 @@ function renderObj(o) {
   const rz = document.createElement("div");
   rz.className = "resize";
   el.appendChild(rz);
-  rz.addEventListener("mousedown", (e) => startResize(e, o));
-  el.addEventListener("mousedown", (e) => startDrag(e, o));
+  onPress(rz, (e) => startResize(e, o));
+  onPress(el, (e) => startDrag(e, o));
   return el;
 }
 
@@ -1045,8 +1168,36 @@ function pagePoint(layer, e) {
   return [ux / state.zoom + info.width / 2, uy / state.zoom + info.height / 2];
 }
 
-function addObject(o, layer) {
-  pushUndo();
+// Press handler for mouse, touch and pen. Mouse keeps "mousedown" (its default actions, such as focus,
+// behave as before); touch and pen use pointer events, since touch never sends mousedown on a drag.
+// Handlers that start a drag call preventDefault, which also stops the duplicate mouse event a tap sends.
+function onPress(el, fn) {
+  el.addEventListener("mousedown", fn);
+  el.addEventListener("pointerdown", (e) => { if (e.pointerType !== "mouse") fn(e); });
+}
+// Follows a drag until the pointer is released (or the browser cancels it).
+function track(move, up) {
+  const end = (ev) => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", end);
+    window.removeEventListener("pointercancel", end);
+    up(ev);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", end);
+  window.addEventListener("pointercancel", end);
+}
+// Records one undo step for a finished drag, if it changed anything.
+function commitDrag(snap) {
+  state.undo.push(snap);
+  if (state.undo.length > 150) state.undo.shift();
+  state.redo = [];
+  lastUndoKey = null;
+  markDirty();
+}
+
+function addObject(o, layer, withUndo = true) {
+  if (withUndo) pushUndo();
   state.objects.push(o);
   const el = renderObj(o);
   (layer || $(`.layer[data-src="${o.page}"]`))?.appendChild(el);
@@ -1055,7 +1206,7 @@ function addObject(o, layer) {
 }
 
 function bindLayer(layer, src) {
-  layer.addEventListener("mousedown", (e) => {
+  onPress(layer, (e) => {
     if (e.button !== 0 || e.target !== layer) return;
     const [x, y] = pagePoint(layer, e);
     const tool = state.tool;
@@ -1071,7 +1222,9 @@ function bindLayer(layer, src) {
       const d = state.textDefaults;
       const rot = extraRot(src);
       const [dx, dy] = frameOffset(rot, 0, -d.size * 0.6);
-      const el = addObject({ id: newId(), type: "text", page: src, x: x + dx, y: y + dy, rot, text: "", ...d }, layer);
+      const snap = snapshot(), undoLen = state.undo.length;
+      const el = addObject({ id: newId(), type: "text", page: src, x: x + dx, y: y + dy, rot, text: "", ...d }, layer, false);
+      Object.assign(el, { _snap: snap, _before: "", _undoLen: undoLen });
       el.focus();
       return;
     }
@@ -1105,8 +1258,6 @@ function startBox(e, layer, src, x0, y0) {
     Object.assign(draft.style, { left: box.x * z + "px", top: box.y * z + "px", width: box.w * z + "px", height: box.h * z + "px" });
   };
   const up = () => {
-    window.removeEventListener("mousemove", move);
-    window.removeEventListener("mouseup", up);
     draft.remove();
     if (!box || box.w < 3 || box.h < 3) return;
     const o = { id: newId(), type: kind, page: src, ...box };
@@ -1114,8 +1265,7 @@ function startBox(e, layer, src, x0, y0) {
     if (kind === "rect" || kind === "ellipse") Object.assign(o, { ...state.shapeDefaults });
     addObject(o, layer);
   };
-  window.addEventListener("mousemove", move);
-  window.addEventListener("mouseup", up);
+  track(move, up);
 }
 
 function startLine(e, layer, src, x0, y0) {
@@ -1136,14 +1286,11 @@ function startLine(e, layer, src, x0, y0) {
     el = fresh;
   };
   const up = () => {
-    window.removeEventListener("mousemove", move);
-    window.removeEventListener("mouseup", up);
     el?.remove();
     if (Math.hypot(o.x2 - o.x1, o.y2 - o.y1) < 3) return;
     addObject(o, layer);
   };
-  window.addEventListener("mousemove", move);
-  window.addEventListener("mouseup", up);
+  track(move, up);
 }
 
 function startInk(e, layer, src) {
@@ -1157,14 +1304,11 @@ function startInk(e, layer, src) {
     el = fresh;
   };
   const up = () => {
-    window.removeEventListener("mousemove", move);
-    window.removeEventListener("mouseup", up);
     el?.remove();
     if (o.points[0].length < 2) return;
     addObject(o, layer);
   };
-  window.addEventListener("mousemove", move);
-  window.addEventListener("mouseup", up);
+  track(move, up);
 }
 
 function startDrag(e, o) {
@@ -1191,8 +1335,6 @@ function startDrag(e, o) {
     else Object.assign(el.style, { left: o.x * state.zoom + "px", top: o.y * state.zoom + "px" });
   };
   const up = () => {
-    window.removeEventListener("mousemove", move);
-    window.removeEventListener("mouseup", up);
     if (moved) {
       state.undo.push(snap);
       state.redo = [];
@@ -1202,34 +1344,33 @@ function startDrag(e, o) {
       showTab("props");
     }
   };
-  window.addEventListener("mousemove", move);
-  window.addEventListener("mouseup", up);
+  track(move, up);
 }
 
 function startEndDrag(e, o, end) {
   e.preventDefault();
   e.stopPropagation();
   const layer = e.target.closest(".layer");
-  pushUndo();
+  const snap = snapshot();
+  let moved = false;
   const move = (ev) => {
+    moved = true;
     [o["x" + end], o["y" + end]] = pagePoint(layer, ev);
     rerenderObj(o);
   };
-  const up = () => {
-    window.removeEventListener("mousemove", move);
-    window.removeEventListener("mouseup", up);
-  };
-  window.addEventListener("mousemove", move);
-  window.addEventListener("mouseup", up);
+  const up = () => { if (moved) commitDrag(snap); };
+  track(move, up);
 }
 
 function startResize(e, o) {
   e.preventDefault();
   e.stopPropagation();
   const layer = e.target.closest(".layer");
-  pushUndo();
+  const snap = snapshot();
+  let moved = false;
   const ratio = o.w / o.h;
   const move = (ev) => {
+    moved = true;
     const [x, y] = pagePoint(layer, ev);
     // Measure in the object's own (possibly counter-rotated) frame.
     const [lx, ly] = frameOffset(-(o.rot || 0), x - o.x, y - o.y);
@@ -1239,12 +1380,10 @@ function startResize(e, o) {
     Object.assign(el.style, { width: o.w * state.zoom + "px", height: o.h * state.zoom + "px" });
   };
   const up = () => {
-    window.removeEventListener("mousemove", move);
-    window.removeEventListener("mouseup", up);
+    if (moved) commitDrag(snap);
     renderPanel();
   };
-  window.addEventListener("mousemove", move);
-  window.addEventListener("mouseup", up);
+  track(move, up);
 }
 
 // Place an image centred on the current page. Signatures pass { height } so long names stay legible.
@@ -1262,15 +1401,23 @@ function placeImage(src, natW, natH, { maxW = 200, height = null } = {}) {
   $(`.obj[data-id="${state.selected.id}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
 }
 
+// "png" | "jpeg" | null, from the MIME type or, when the browser gives none (some Windows apps), the name.
+function imageKind(file) {
+  const m = /^image\/(png|jpeg)$/.exec(file.type) || (!file.type && /\.(png|jpe?g)$/i.exec(file.name));
+  return m ? (m[1].toLowerCase() === "png" ? "png" : "jpeg") : null;
+}
 function readImage(file, cb) {
-  if (!/^image\/(png|jpeg)$/.test(file.type)) return toast("Chỉ hỗ trợ ảnh PNG hoặc JPG.", true);
+  const kind = imageKind(file);
+  if (!kind) return toast("Chỉ hỗ trợ ảnh PNG hoặc JPG.", true);
   if (file.size > 10 * 1024 * 1024) return toast("Ảnh vượt quá 10 MB.", true);
   const reader = new FileReader();
   reader.onload = () => {
+    // A file without a MIME type reads as data:application/octet-stream, which the export rejects.
+    const src = reader.result.replace(/^data:[^;,]*/, "data:image/" + kind);
     const img = new Image();
-    img.onload = () => cb(reader.result, img);
+    img.onload = () => cb(src, img);
     img.onerror = () => toast("Không đọc được ảnh.", true);
-    img.src = reader.result;
+    img.src = src;
   };
   reader.readAsDataURL(file);
 }
@@ -1438,15 +1585,33 @@ function forEachMatch(re, fn) {
   }
   return count;
 }
-$("#find-count").addEventListener("click", () => {
+// Find & replace covers every page, so it waits for the text still loading in the background.
+async function allSpansLoaded() {
+  const doc = state.doc;
+  if (doc.pages.every((p) => p.spans)) return true;
+  $("#find-result").textContent = "Đang đọc chữ trên các trang…";
+  try {
+    await loadAllSpans(doc);
+  } catch (e) {
+    if (state.doc === doc) $("#find-result").textContent = e.message;
+    return false;
+  }
+  if (state.doc === doc) return true;
+  // Another file was opened meanwhile: this search no longer applies.
+  $("#find-result").textContent = "";
+  return false;
+}
+$("#find-count").addEventListener("click", async () => {
   const re = findRegex();
   if (!re) return ($("#find-result").textContent = "Nhập nội dung cần tìm.");
+  if (!(await allSpansLoaded())) return;
   const n = forEachMatch(re);
   $("#find-result").textContent = n ? `Tìm thấy ${n} kết quả.` : "Không tìm thấy.";
 });
-$("#find-apply").addEventListener("click", () => {
+$("#find-apply").addEventListener("click", async () => {
   const re = findRegex();
   if (!re) return ($("#find-result").textContent = "Nhập nội dung cần tìm.");
+  if (!(await allSpansLoaded())) return;
   const repl = $("#replace-text").value;
   if (!forEachMatch(re)) return ($("#find-result").textContent = "Không tìm thấy.");
   pushUndo();
@@ -1665,7 +1830,7 @@ $("#btn-draft").addEventListener("click", async () => {
   if (!state.doc) return;
   document.activeElement?.blur?.();
   try {
-    await idb.put("current", { file: state.file, name: state.doc.name, snap: snapshot(), savedAt: Date.now() });
+    await idb.put("current", { file: state.file, name: state.doc.name, snap: fullSnapshot(), savedAt: Date.now() });
     state.status = "draft";
     state.statusAt = Date.now();
     updateStatus();
@@ -1710,9 +1875,10 @@ $("#btn-export").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    const docId = state.doc.id;
     let res = await save();
     if (res.status === 404) {
-      await reupload();
+      await reupload(docId);
       res = await save();
     }
     if (!res.ok) {
