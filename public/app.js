@@ -73,6 +73,12 @@ const fmtTime = (t) => new Date(t).toLocaleTimeString("vi-VN", { hour: "2-digit"
 const fmtSize = (b) => (b >= 1048576 ? (b / 1048576).toFixed(1).replace(".", ",") + " MB" : Math.max(1, Math.round(b / 1024)) + " KB");
 const initials = (name) => (name || "?").trim().split(/\s+/).map((w) => w[0]).slice(-2).join("").toUpperCase();
 
+// fetch() rejects with a TypeError ("Failed to fetch") when the connection drops or the server is
+// restarting: show that in Vietnamese instead of the browser's English message.
+// (Chrome "Failed to fetch", Firefox "NetworkError when attempting…", Safari "Load failed"; other
+// TypeErrors are bugs and keep their own message.)
+const isNetworkError = (e) => e instanceof TypeError && /fetch|network|load failed/i.test(e.message);
+const errText = (e) => (isNetworkError(e) ? "Mất kết nối tới máy chủ, vui lòng thử lại." : e?.message || String(e));
 function toast(msg, isErr = false) {
   const t = $("#toast");
   t.textContent = msg;
@@ -382,8 +388,8 @@ async function openFile(file, restoreSnap = null) {
     return true;
   } catch (e) {
     if (seq !== openSeq) return false;
-    showUploadError(e.message);
-    toast(e.message, true);
+    showUploadError(errText(e));
+    toast(errText(e), true);
     return false;
   } finally {
     if (seq === openSeq) busy(false);
@@ -474,7 +480,7 @@ function fillSpans(layer) {
     // A re-render may replace this layer meanwhile; the new one is filled on its own.
     ensurePageSpans(src)
       .then(() => layer.isConnected && fillSpans(layer))
-      .catch((e) => layer.isConnected && toast(e.message, true))
+      .catch((e) => layer.isConnected && toast(errText(e), true))
       .finally(() => delete layer.dataset.loading);
     return;
   }
@@ -527,7 +533,7 @@ function renderPages() {
         if (img.dataset.retried) return toast(`Không tải được hình trang ${idx + 1}.`, true);
         img.dataset.retried = "1";
         delete img.dataset.key;
-        reupload(docIdOf(img.src)).then(() => loadPageImage(img)).catch((e) => toast(e.message, true));
+        reupload(docIdOf(img.src)).then(() => loadPageImage(img)).catch((e) => toast(errText(e), true));
       };
       inner.appendChild(img);
     }
@@ -1940,7 +1946,7 @@ $("#btn-export").addEventListener("click", async () => {
     });
     // A dropped connection (network blip, server restart) is retried once; HTTP errors are not.
     const save = () => post().catch((e) => {
-      if (!(e instanceof TypeError)) throw e;
+      if (!isNetworkError(e)) throw e;
       return new Promise((r) => setTimeout(r, 800)).then(post);
     });
     const docId = state.doc.id;
@@ -1966,7 +1972,7 @@ $("#btn-export").addEventListener("click", async () => {
     updateStatus();
     toast("Đã xuất tệp PDF");
   } catch (e) {
-    toast(e.message, true);
+    toast(errText(e), true);
   } finally {
     busy(false);
   }
