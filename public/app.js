@@ -254,6 +254,37 @@ function pageEdits(src) {
   }
   return { edits, rendered };
 }
+// Page images and thumbnails that failed (server down, restarting, connection lost) are requested again
+// once the server answers: checked with growing pauses (3 s up to 30 s) while any image is broken, and
+// right away when the browser comes back online. Each image gets a limited number of such retries.
+let recoverTimer = null, recoverDelay = 3000;
+function retryBrokenImages() {
+  if (!state.doc) return;
+  for (const im of document.querySelectorAll("#pages img, #thumbs img")) {
+    const broken = im.dataset.failed || (im.complete && im.getAttribute("src") && !im.naturalWidth);
+    if (!broken || !im._reload) continue;
+    const n = Number(im.dataset.recoveries || 0);
+    if (n >= 5) continue;
+    im.dataset.recoveries = n + 1;
+    im._reload();
+  }
+}
+function scheduleRecovery() {
+  if (recoverTimer) return;
+  recoverTimer = setTimeout(async () => {
+    recoverTimer = null;
+    const up = await fetch("/healthz", { cache: "no-store" }).then((r) => r.ok, () => false);
+    if (up) {
+      recoverDelay = 3000;
+      retryBrokenImages();
+    } else {
+      recoverDelay = Math.min(recoverDelay * 2, 30000);
+      scheduleRecovery();
+    }
+  }, recoverDelay);
+}
+window.addEventListener("online", retryBrokenImages);
+
 async function loadPageImage(img) {
   const src = Number(img.dataset.src);
   const { edits, rendered } = pageEdits(src);
@@ -264,7 +295,13 @@ async function loadPageImage(img) {
   const docId = state.doc.id;
   const url = `/api/doc/${docId}/page/${src}?scale=${img.dataset.scale}`;
   const show = (u) => {
-    const done = () => { img._rendered = rendered; delete img.dataset.retried; syncMasks(img); };
+    const done = () => {
+      img._rendered = rendered;
+      delete img.dataset.retried;
+      delete img.dataset.failed;
+      delete img.dataset.recoveries;
+      syncMasks(img);
+    };
     if (img.complete && img.naturalWidth && img.src === new URL(u, location.href).href) return done();
     img.onload = done;
     img.src = u;
@@ -289,7 +326,12 @@ async function loadPageImage(img) {
     }
     if (img.dataset.key === key) show(objUrl); // skip if a newer request superseded this one
   } catch {
-    if (img.dataset.key === key) toast("Không cập nhật được hình xem trước của trang.", true);
+    if (img.dataset.key === key) {
+      delete img.dataset.key; // so the same preview is requested again later
+      img.dataset.failed = "1";
+      scheduleRecovery();
+      toast("Không cập nhật được hình xem trước của trang.", true);
+    }
   }
 }
 // The overlay shows a span's current text whenever the page image does not show it (while typing, or
@@ -529,11 +571,26 @@ function renderPages() {
       img.alt = `Trang ${idx + 1}`;
       img.dataset.src = src;
       img.dataset.scale = renderScale.toFixed(2);
-      img.onerror = () => {
-        if (img.dataset.retried) return toast(`Không tải được hình trang ${idx + 1}.`, true);
-        img.dataset.retried = "1";
+      img._reload = () => {
         delete img.dataset.key;
-        reupload(docIdOf(img.src)).then(() => loadPageImage(img)).catch((e) => toast(errText(e), true));
+        delete img.dataset.retried;
+        delete img.dataset.failed;
+        loadPageImage(img);
+      };
+      img.onerror = () => {
+        delete img.dataset.key;
+        if (img.dataset.retried) {
+          // Given up for now: re-requested once the server answers again (see scheduleRecovery).
+          img.dataset.failed = "1";
+          scheduleRecovery();
+          return toast(`Không tải được hình trang ${idx + 1}.`, true);
+        }
+        img.dataset.retried = "1";
+        reupload(docIdOf(img.src)).then(() => loadPageImage(img)).catch((e) => {
+          img.dataset.failed = "1";
+          scheduleRecovery();
+          toast(errText(e), true);
+        });
       };
       inner.appendChild(img);
     }
@@ -586,13 +643,20 @@ function renderThumbs() {
         <button class="icon-btn sm" title="Tuỳ chọn trang">${icon("more")}</button></div>`;
     // The server forgets documents after an hour: lazy thumbnails loaded later would 404.
     const timg = t.querySelector("img");
-    if (timg) timg.onerror = () => {
-      if (timg.dataset.retried) return;
-      timg.dataset.retried = "1";
-      reupload(docIdOf(timg.src))
-        .then(() => (timg.src = `/api/doc/${state.doc.id}/page/${src}?scale=${(s * 2).toFixed(3)}`))
-        .catch(() => {});
-    };
+    if (timg) {
+      timg._reload = () => {
+        delete timg.dataset.retried;
+        delete timg.dataset.failed;
+        timg.src = `/api/doc/${state.doc.id}/page/${src}?scale=${(s * 2).toFixed(3)}`;
+      };
+      timg.onload = () => { delete timg.dataset.retried; delete timg.dataset.recoveries; };
+      timg.onerror = () => {
+        const giveUp = () => { timg.dataset.failed = "1"; scheduleRecovery(); };
+        if (timg.dataset.retried) return giveUp();
+        timg.dataset.retried = "1";
+        reupload(docIdOf(timg.src)).then(() => timg._reload(), giveUp);
+      };
+    }
     t.addEventListener("click", (e) => {
       if (e.target.closest(".icon-btn")) return openPageMenu(e.target.closest(".icon-btn"), idx);
       goToPage(idx);
