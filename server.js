@@ -82,13 +82,32 @@ function fontFile(family, bold, italic) {
 // In-memory document store: id -> { bytes, name, lastAccess }
 const docs = new Map();
 const MAX_TOTAL_BYTES = Number(process.env.MAX_TOTAL_BYTES) || 1024 * 1024 * 1024;
-// A parsed MuPDF document is kept per upload for read-only page renders (no re-parse per image).
+// A parsed MuPDF document is kept for read-only page renders (no re-parse per image), but only for the
+// few most recently used uploads: each costs several times its file size in WebAssembly memory, which
+// never shrinks, and on a 512 MB host keeping one per upload ran the server out of memory.
+const MAX_PARSED = Number(process.env.MAX_PARSED_DOCS) || 3;
+const parsedOrder = []; // doc entries with an open mdoc, least recently used first
+function closeParsed(d) {
+  try { d.mdoc?.destroy?.(); } catch { /* already gone */ }
+  d.mdoc = null;
+  d.fontInfo = null; // keyed by font pointers of the closed document
+  const i = parsedOrder.indexOf(d);
+  if (i >= 0) parsedOrder.splice(i, 1);
+}
+function parsed(d, mdoc = null) {
+  if (mdoc && d.mdoc !== mdoc) { closeParsed(d); d.mdoc = mdoc; }
+  d.mdoc ||= mupdf.Document.openDocument(d.bytes, "application/pdf");
+  const i = parsedOrder.indexOf(d);
+  if (i >= 0) parsedOrder.splice(i, 1);
+  parsedOrder.push(d);
+  while (parsedOrder.length > MAX_PARSED) closeParsed(parsedOrder[0]);
+  return d.mdoc;
+}
 function dropDoc(id) {
   const d = docs.get(id);
   if (!d) return;
   docs.delete(id);
-  try { d.mdoc?.destroy?.(); } catch { /* already gone */ }
-  d.mdoc = null;
+  closeParsed(d);
 }
 function storeDoc(id, doc) {
   docs.set(id, doc);
@@ -312,7 +331,9 @@ app.post("/api/upload", uploadRateLimit, (req, res) => {
       const id = crypto.randomUUID();
       const name = Buffer.from(req.file.originalname, "latin1").toString("utf8");
       // The parsed document stays open for the page renders that follow right away.
-      storeDoc(id, { bytes, name, lastAccess: Date.now(), mdoc: doc });
+      const entry = { bytes, name, lastAccess: Date.now(), mdoc: null };
+      storeDoc(id, entry);
+      parsed(entry, doc);
       doc = null;
       res.json({ id, name, pages });
     } catch (e) {
@@ -339,8 +360,7 @@ function renderPage(req, res) {
       doc = mupdf.Document.openDocument(d.bytes, "application/pdf");
       own = true;
     } else {
-      d.mdoc ||= mupdf.Document.openDocument(d.bytes, "application/pdf");
-      doc = d.mdoc;
+      doc = parsed(d);
     }
     if (!Number.isInteger(n) || n < 0 || n >= doc.countPages())
       return res.status(400).json({ error: "Số trang không hợp lệ." });
@@ -408,15 +428,15 @@ app.get("/api/doc/:id/spans", (req, res) => {
   const d = getDoc(req, res);
   if (!d) return;
   try {
-    d.mdoc ||= mupdf.Document.openDocument(d.bytes, "application/pdf");
-    const count = d.mdoc.countPages();
+    const mdoc = parsed(d);
+    const count = mdoc.countPages();
     const from = toNum(req.query.from), to = Math.min(toNum(req.query.to), count, from + 50); // "" -> NaN, not 0
     if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || from >= count || to <= from)
       return res.status(400).json({ error: "Khoảng trang không hợp lệ." });
     d.fontInfo ||= new Map(); // font classification shared by every page of the document
     const pages = [];
     for (let i = from; i < to; i++) {
-      const page = d.mdoc.loadPage(i);
+      const page = mdoc.loadPage(i);
       try {
         pages.push({ n: i, spans: extractSpans(page, i, d.fontInfo) });
       } finally {
@@ -703,6 +723,18 @@ function cleanOrder(order, pageCount) {
 
 class BadRequest extends Error {}
 
+// MuPDF's asUint8Array() is a view into WebAssembly memory, not a copy. pdf-lib parses and saves
+// asynchronously, and requests served in between (page renders, text) reuse or grow that memory, so
+// the view changed under it: exports failed at random with "not a dict (null)" / "non-page object in
+// page tree", most often right after a re-upload, when many requests arrive together.
+function copyOut(buf) {
+  try {
+    return buf.asUint8Array().slice();
+  } finally {
+    buf.destroy?.();
+  }
+}
+
 app.post("/api/doc/:id/save", async (req, res) => {
   const d = getDoc(req, res);
   if (!d) return;
@@ -761,7 +793,7 @@ app.post("/api/doc/:id/save", async (req, res) => {
 
     // decrypt: owner-password-only files would otherwise keep /Encrypt and pdf-lib would
     // append plaintext objects to an encrypted file.
-    const redacted = doc.saveToBuffer("compress,decrypt").asUint8Array();
+    const redacted = copyOut(doc.saveToBuffer("compress,decrypt"));
 
     // 2) Draw new content with pdf-lib.
     const pdf = await PDFDocument.load(redacted, { ignoreEncryption: true });
@@ -937,7 +969,7 @@ app.post("/api/doc/:id/save", async (req, res) => {
           acroForm.put("Fields", live);
           root.put("AcroForm", acroForm);
         }
-        out = final.saveToBuffer("garbage=compact,compress").asUint8Array();
+        out = copyOut(final.saveToBuffer("garbage=compact,compress"));
       } finally {
         final.destroy?.();
       }

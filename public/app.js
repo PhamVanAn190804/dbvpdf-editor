@@ -624,8 +624,9 @@ function renderSpan(s) {
     }
   });
   el.addEventListener("dblclick", () => state.tool === "select" && startEditSpan(el, s));
+  el.addEventListener("paste", (e) => pastePlain(e, false));
   el.addEventListener("input", () => {
-    setEdit(s, { text: el.innerText.replace(/\n+$/, "").replace(/\n/g, " ") });
+    setEdit(s, { text: el.innerText.normalize("NFC").replace(/\n+$/, "").replace(/\n/g, " ") });
     el.classList.add("edited");
   });
   el.addEventListener("keydown", (e) => {
@@ -771,7 +772,8 @@ function renderObj(o) {
       el._before = o.text;
       el._undoLen = state.undo.length;
     });
-    el.addEventListener("input", () => { o.text = textOf(el); });
+    el.addEventListener("paste", (e) => pastePlain(e, true));
+    el.addEventListener("input", () => { o.text = textOf(el).normalize("NFC"); });
     el.addEventListener("blur", () => {
       const snap = el._snap;
       el._snap = null;
@@ -810,6 +812,37 @@ function renderObj(o) {
   onPress(rz, (e) => startResize(e, o));
   onPress(el, (e) => startDrag(e, o));
   return el;
+}
+
+// Pasting into text on the page inserts plain text only. Otherwise the browser pastes the source's
+// HTML (Word, Excel, Zalo, web pages): its fonts and colours, sometimes an image instead of the
+// text, and hidden characters. Vietnamese copied as decomposed accents (NFD) is recomposed, so each
+// letter is drawn as one glyph in the document's font.
+function cleanPasted(text, multiline) {
+  let t = text
+    .normalize("NFC")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[   ]/g, " ") // non-breaking spaces
+    .replace(/[​-‍⁠﻿­]/g, "") // zero-width characters, soft hyphen
+    .replace(/\t/g, " ");
+  if (!multiline) t = t.replace(/\s*\n\s*/g, " ").trim();
+  return t;
+}
+function pastePlain(e, multiline) {
+  e.preventDefault();
+  const raw = e.clipboardData?.getData("text/plain") || "";
+  const text = cleanPasted(raw, multiline);
+  if (!text) return toast("Chỉ dán được chữ (không dán hình ảnh vào đoạn chữ).", true);
+  // insertText keeps the browser's own undo (Ctrl+Z while typing) and fires "input" like typing does.
+  if (!document.execCommand("insertText", false, text)) {
+    const sel = getSelection();
+    if (!sel.rangeCount) return;
+    const r = sel.getRangeAt(0);
+    r.deleteContents();
+    r.insertNode(document.createTextNode(text));
+    r.collapse(false);
+    e.target.dispatchEvent(new Event("input", { bubbles: true }));
+  }
 }
 
 function textOf(el) {

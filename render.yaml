@@ -15,10 +15,16 @@ services:
       # Free instances have 512 MB RAM: keep uploads and the in-memory document store small.
       - key: MAX_UPLOAD_MB
         value: "20"
+      # Original files kept in memory (LRU; evicted ones are re-sent by the browser when needed).
+      # Measured: ~90 MB base + this + ~150 MB for MuPDF renders must stay well under 512 MB.
       - key: MAX_TOTAL_BYTES
-        value: "120000000"
+        value: "80000000"
+      # Parsed documents kept open for fast page renders (each costs several times its file size).
+      - key: MAX_PARSED_DOCS
+        value: "3"
+      # Every open, drop and automatic re-send of an expired document counts; 40 was easy to reach.
       - key: UPLOADS_PER_10MIN
-        value: "40"
+        value: "150"
       # Shared password for testers; set it in the Render dashboard (leave empty to disable).
       - key: SITE_PASSWORD
         sync: false
