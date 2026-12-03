@@ -339,14 +339,19 @@ async function postFile(file) {
   return data;
 }
 
+// Several opens can overlap (e.g. two files dropped in quick succession): the latest one wins, and an
+// earlier upload that finishes later is discarded. Returns true when this file was opened.
+let openSeq = 0;
 async function openFile(file, restoreSnap = null) {
   $("#upload-error").hidden = true;
   if (!file) return;
   if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") return showUploadError("Vui lòng chọn tệp PDF.");
   if (file.size > maxUploadMB * 1024 * 1024) return showUploadError(`Tệp vượt quá ${maxUploadMB} MB.`);
+  const seq = ++openSeq;
   busy(true, "Đang tải lên và phân tích PDF…");
   try {
     const data = await postFile(file);
+    if (seq !== openSeq) return false;
     Object.assign(state, {
       doc: data, file, edits: {}, objects: [], blanks: [], selected: null, undo: [], redo: [], current: 0,
       order: data.pages.map((_, src) => ({ src, rotate: 0 })), status: "clean", statusAt: null,
@@ -373,11 +378,14 @@ async function openFile(file, restoreSnap = null) {
       const spans = data.pages.reduce((n, p) => n + p.spans.length, 0);
       if (!spans) toast("Không tìm thấy chữ có thể sửa (có thể là PDF scan). Bạn vẫn có thể thêm chữ, ảnh, chữ ký…");
     }).catch(() => {});
+    return true;
   } catch (e) {
+    if (seq !== openSeq) return false;
     showUploadError(e.message);
     toast(e.message, true);
+    return false;
   } finally {
-    busy(false);
+    if (seq === openSeq) busy(false);
   }
 }
 function showUploadError(msg) {
@@ -1171,19 +1179,28 @@ function pagePoint(layer, e) {
 // Press handler for mouse, touch and pen. Mouse keeps "mousedown" (its default actions, such as focus,
 // behave as before); touch and pen use pointer events, since touch never sends mousedown on a drag.
 // Handlers that start a drag call preventDefault, which also stops the duplicate mouse event a tap sends.
+// While a drag is in progress, presses by other fingers or pens (pinch, palm) are ignored. Mouse presses
+// are never blocked, so a release the page missed can't leave the mouse stuck.
+let dragActive = false;
 function onPress(el, fn) {
   el.addEventListener("mousedown", fn);
-  el.addEventListener("pointerdown", (e) => { if (e.pointerType !== "mouse") fn(e); });
+  el.addEventListener("pointerdown", (e) => { if (e.pointerType !== "mouse" && !dragActive) fn(e); });
 }
-// Follows a drag until the pointer is released (or the browser cancels it).
-function track(move, up) {
+// Follows the drag started by press event e0 until that pointer is released (or the browser cancels
+// it). Events from any other pointer, such as a second finger, are ignored.
+function track(e0, move, up) {
+  const mine = e0.pointerId !== undefined ? (ev) => ev.pointerId === e0.pointerId : (ev) => ev.pointerType === "mouse";
+  const onMove = (ev) => { if (mine(ev)) move(ev); };
   const end = (ev) => {
-    window.removeEventListener("pointermove", move);
+    if (!mine(ev)) return;
+    window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", end);
     window.removeEventListener("pointercancel", end);
+    dragActive = false;
     up(ev);
   };
-  window.addEventListener("pointermove", move);
+  dragActive = true;
+  window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", end);
   window.addEventListener("pointercancel", end);
 }
@@ -1265,7 +1282,7 @@ function startBox(e, layer, src, x0, y0) {
     if (kind === "rect" || kind === "ellipse") Object.assign(o, { ...state.shapeDefaults });
     addObject(o, layer);
   };
-  track(move, up);
+  track(e, move, up);
 }
 
 function startLine(e, layer, src, x0, y0) {
@@ -1290,7 +1307,7 @@ function startLine(e, layer, src, x0, y0) {
     if (Math.hypot(o.x2 - o.x1, o.y2 - o.y1) < 3) return;
     addObject(o, layer);
   };
-  track(move, up);
+  track(e, move, up);
 }
 
 function startInk(e, layer, src) {
@@ -1308,7 +1325,7 @@ function startInk(e, layer, src) {
     if (o.points[0].length < 2) return;
     addObject(o, layer);
   };
-  track(move, up);
+  track(e, move, up);
 }
 
 function startDrag(e, o) {
@@ -1344,7 +1361,7 @@ function startDrag(e, o) {
       showTab("props");
     }
   };
-  track(move, up);
+  track(e, move, up);
 }
 
 function startEndDrag(e, o, end) {
@@ -1359,7 +1376,7 @@ function startEndDrag(e, o, end) {
     rerenderObj(o);
   };
   const up = () => { if (moved) commitDrag(snap); };
-  track(move, up);
+  track(e, move, up);
 }
 
 function startResize(e, o) {
@@ -1383,7 +1400,7 @@ function startResize(e, o) {
     if (moved) commitDrag(snap);
     renderPanel();
   };
-  track(move, up);
+  track(e, move, up);
 }
 
 // Place an image centred on the current page. Signatures pass { height } so long names stay legible.
@@ -1846,7 +1863,7 @@ async function showDraftCard() {
     $("#draft-card").hidden = false;
     $("#draft-info").textContent = `${d.name} · lưu lúc ${fmtTime(d.savedAt)} ${new Date(d.savedAt).toLocaleDateString("vi-VN")}`;
     $("#draft-resume").onclick = async () => {
-      await openFile(new File([d.file], d.name, { type: "application/pdf" }), d.snap);
+      if (!(await openFile(new File([d.file], d.name, { type: "application/pdf" }), d.snap))) return;
       state.statusAt = d.savedAt;
       updateStatus();
     };
