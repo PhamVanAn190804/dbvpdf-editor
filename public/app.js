@@ -832,7 +832,8 @@ function pastePlain(e, multiline) {
   e.preventDefault();
   const raw = e.clipboardData?.getData("text/plain") || "";
   const text = cleanPasted(raw, multiline);
-  if (!text) return toast("Chỉ dán được chữ (không dán hình ảnh vào đoạn chữ).", true);
+  // Nothing to insert: say why only when the clipboard had no text at all (e.g. an image).
+  if (!text) return raw ? undefined : toast("Chỉ dán được chữ (không dán hình ảnh vào đoạn chữ).", true);
   // insertText keeps the browser's own undo (Ctrl+Z while typing) and fires "input" like typing does.
   if (!document.execCommand("insertText", false, text)) {
     const sel = getSelection();
@@ -1932,10 +1933,15 @@ $("#btn-export").addEventListener("click", async () => {
   };
   busy(true, "Đang tạo tệp PDF…");
   try {
-    const save = () => fetch(`/api/doc/${state.doc.id}/save`, {
+    const post = () => fetch(`/api/doc/${state.doc.id}/save`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+    });
+    // A dropped connection (network blip, server restart) is retried once; HTTP errors are not.
+    const save = () => post().catch((e) => {
+      if (!(e instanceof TypeError)) throw e;
+      return new Promise((r) => setTimeout(r, 800)).then(post);
     });
     const docId = state.doc.id;
     let res = await save();

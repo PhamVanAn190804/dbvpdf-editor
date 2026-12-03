@@ -999,4 +999,10 @@ app.use((err, req, res, next) => {
   });
 });
 
-app.listen(PORT, () => console.log(`PDF editor running at http://localhost:${PORT}`));
+const server = app.listen(PORT, () => console.log(`PDF editor running at http://localhost:${PORT}`));
+// Page renders run synchronously and can block the event loop for seconds on a heavy page. Node's
+// default 5 s keep-alive timeout then closed idle sockets that the browser (or Render's proxy) had
+// already sent the next request on: a POST /save is not retried, so exports failed with a reset
+// connection. Keep idle connections longer than typical proxy idle timeouts (60 s).
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
