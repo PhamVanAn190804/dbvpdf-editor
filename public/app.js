@@ -232,6 +232,7 @@ let editingSpanId = null;
 const previewEdit = (e) => ({
   bbox: e.bbox, origin: e.origin, origSize: e.origSize ?? e.size, size: e.size, text: e.text, family: e.family,
   bold: e.bold, italic: e.italic, underline: e.underline, color: e.color, fontName: e.fontName, keepFont: e.keepFont,
+  align: e.align || "left",
 });
 function pageEdits(src) {
   const edits = [], rendered = new Map();
@@ -313,8 +314,8 @@ function schedulePagePreviews(delay = 60) {
 function spanView(span) {
   const e = state.edits[span.id];
   return e
-    ? { text: e.text, size: e.size, family: e.family, bold: e.bold, italic: e.italic, underline: e.underline, color: e.color }
-    : { text: span.text, size: span.size, family: span.family, bold: span.bold, italic: span.italic, underline: false, color: rgbToHex(span.color) };
+    ? { text: e.text, size: e.size, family: e.family, bold: e.bold, italic: e.italic, underline: e.underline, color: e.color, align: e.align || "left" }
+    : { text: span.text, size: span.size, family: span.family, bold: span.bold, italic: span.italic, underline: false, color: rgbToHex(span.color), align: "left" };
 }
 // keepFont: family and style untouched, so the server draws the new text with the span's embedded font.
 const spanEditBase = (span) => ({ page: spanPage(span.id), bbox: span.bbox, origin: span.origin, origSize: span.size, fontName: span.fontName });
@@ -322,7 +323,7 @@ function setEdit(span, patch) {
   const next = { ...spanView(span), ...patch };
   const unchanged =
     next.text === span.text && next.size === span.size && next.family === span.family && next.bold === span.bold &&
-    next.italic === span.italic && !next.underline && next.color === rgbToHex(span.color);
+    next.italic === span.italic && !next.underline && next.color === rgbToHex(span.color) && next.align === "left";
   const keepFont = next.family === span.family && next.bold === span.bold && next.italic === span.italic;
   if (unchanged) delete state.edits[span.id];
   else state.edits[span.id] = { ...spanEditBase(span), ...next, keepFont };
@@ -679,7 +680,17 @@ function applyTextStyle(el, v) {
   el.style.textDecoration = v.underline ? "underline" : "none";
   if (v.align) el.style.textAlign = v.align;
   el.style.color = v.color;
-  if (el.classList.contains("span")) syncSpanInk(el);
+  if (el.classList.contains("span")) {
+    // Anchor the overlay like the export: longer right-aligned text grows to the left, centred both ways.
+    const s = findSpan(el.dataset.id);
+    if (s) {
+      const z = state.zoom, a = v.align || "left";
+      const x = a === "right" ? s.bbox[2] : a === "center" ? (s.bbox[0] + s.bbox[2]) / 2 : s.bbox[0];
+      el.style.left = x * z + "px";
+      el.style.transform = a === "right" ? "translateX(-100%)" : a === "center" ? "translateX(-50%)" : "";
+    }
+    syncSpanInk(el);
+  }
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -968,7 +979,7 @@ function textControls(v, isSpan, title = null) {
         <button class="sq ${v.bold ? "on" : ""}" data-toggle="bold" title="Đậm (Ctrl+B)"><b>B</b></button>
         <button class="sq ${v.italic ? "on" : ""}" data-toggle="italic" title="Nghiêng (Ctrl+I)"><i style="font-family:serif">I</i></button>
         <button class="sq ${v.underline ? "on" : ""}" data-toggle="underline" title="Gạch chân (Ctrl+U)"><u>U</u></button>
-        <button class="sq" data-act="align" title="${isSpan ? "Căn lề chỉ áp dụng cho hộp văn bản mới" : "Căn lề"}" ${isSpan ? "disabled" : ""}>${icon(alignIcon)}</button>
+        <button class="sq" data-act="align" title="${isSpan ? "Căn lề: trái (giữ điểm đầu), giữa, phải (giữ mép phải, vd. số tiền trước chữ “đồng”)" : "Căn lề"}">${icon(alignIcon)}</button>
       </div></div>
     <div class="p-group"><span class="p-label">Màu văn bản</span>${colorRow("color", v.color)}</div>`;
 }

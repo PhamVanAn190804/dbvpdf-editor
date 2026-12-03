@@ -738,19 +738,18 @@ export function applyTextEdits(doc, pageIndex, edits, opts) {
       if (last && last.kind === kind) { last.text += ch; if (code !== null) last.codes.push(code); }
       else pieces.push({ kind, text: ch, codes: code !== null ? [code] : [] });
     }
-    let x = 0;
+    // Measure every piece first, so that the line can be aligned before it is drawn.
     for (const p of pieces) {
-      const at = mul(translate(x, 0), frame);
       if (p.kind === "orig") {
         // Whitespace merged into an original run without its own code: encode or drop it.
         // TJ: glyphs whose /W entry differs from their real advance get a spacing correction.
-        const tj = [];
-        let width = 0;
+        p.tj = [];
+        p.width = 0;
         for (const ch of p.text) {
           const code = encodeChar(info, ch);
           if (code === null) {
-            tj.push(fmt((-0.25 * Tfs * 1000) / Tfs));
-            width += 0.25 * Tfs;
+            p.tj.push(fmt((-0.25 * Tfs * 1000) / Tfs));
+            p.width += 0.25 * Tfs;
             continue;
           }
           if (info.toUni.get(code) !== ch && (info.bpc === 2 || get(info.ref.resolve(), "ToUnicode"))) {
@@ -758,27 +757,49 @@ export function applyTextEdits(doc, pageIndex, edits, opts) {
             (info.added ||= new Map()).set(code, ch);
           }
           const declared = codeWidth(info, code), real = glyphWidth(info, code);
-          tj.push("<" + code.toString(16).padStart(info.bpc * 2, "0") + ">");
-          if (Math.abs(declared - real) > 1e-4) tj.push(fmt((declared - real) * 1000));
-          width += real * Tfs + Tc + (info.bpc === 1 && code === 32 ? Tw : 0);
+          p.tj.push("<" + code.toString(16).padStart(info.bpc * 2, "0") + ">");
+          if (Math.abs(declared - real) > 1e-4) p.tj.push(fmt((declared - real) * 1000));
+          p.width += real * Tfs + Tc + (info.bpc === 1 && code === 32 ? Tw : 0);
         }
+      } else {
+        p.runs = opts.fallback(p.text, e);
+        p.width = p.runs.reduce((w, run) => w + (run.width * Tfs * sy) / sx, 0);
+      }
+    }
+    const total = pieces.reduce((w, p) => w + p.width, 0);
+    // align right/center: keep the original span's right edge/centre (e.g. an amount right before
+    // "đồng"), measured along the text direction in the frame's units.
+    let x = 0;
+    if (e.align === "right" || e.align === "center") {
+      const [dx, dy] = [frame[0] * pageCtm[0] + frame[1] * pageCtm[2], frame[0] * pageCtm[1] + frame[1] * pageCtm[3]];
+      const unit = Math.hypot(dx, dy); // page-space length of one frame unit along the line
+      // The span box gives the original width only for text running horizontally on the page.
+      if (unit > 0 && Math.abs(dy) < 1e-3 * unit) {
+        const origWidth = (e.bbox[2] - e.bbox[0]) / unit;
+        x = (origWidth - total) * (e.align === "right" ? 1 : 0.5);
+      }
+    }
+    const x0 = x;
+    for (const p of pieces) {
+      if (p.kind === "orig") {
+        const at = mul(translate(x, 0), frame);
         const fontName = addResource(pageRes, "Font", info.ref, "PSF");
         items.push({ raw:
           `BT /${fontName} ${fmt(Tfs)} Tf ${fmt(Tc)} Tc ${fmt(Tw)} Tw 100 Tz 0 Ts ${Tr} Tr ` +
           `${color} rg ${color} RG ${g ? fmt(g.lw * scale) : 1} w ` +
-          `${at.map(fmt).join(" ")} Tm [${tj.join(" ")}] TJ ET` });
-        x += width;
+          `${at.map(fmt).join(" ")} Tm [${p.tj.join(" ")}] TJ ET` });
+        x += p.width;
       } else {
-        for (const run of opts.fallback(p.text, e)) {
+        for (const run of p.runs) {
           const ra = mul(translate(x, 0), frame);
           items.push({ run, x: ra[4], y: ra[5], size: Tfs * sy, angle, color: e.color });
           x += (run.width * Tfs * sy) / sx;
         }
       }
     }
-    if (e.underline && x > 0) {
+    if (e.underline && x > x0) {
       const y = -0.12 * Tfs;
-      items.push({ raw: `q ${frame.map(fmt).join(" ")} cm ${color} RG ${fmt(Math.max(0.5, Tfs * 0.06))} w 0 ${fmt(y)} m ${fmt(x)} ${fmt(y)} l S Q` });
+      items.push({ raw: `q ${frame.map(fmt).join(" ")} cm ${color} RG ${fmt(Math.max(0.5, Tfs * 0.06))} w ${fmt(x0)} ${fmt(y)} m ${fmt(x)} ${fmt(y)} l S Q` });
     }
   });
 
